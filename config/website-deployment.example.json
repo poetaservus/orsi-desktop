@@ -1,0 +1,13 @@
+{
+  "name": "example-site",
+  "source": "example-site/dist",
+  "protocol": "ftps-explicit",
+  "host": "ftp.example.com",
+  "port": 21,
+  "remote_root": "/example-web-root",
+  "public_url": "https://www.example.com/",
+  "credential_ref": "example-site",
+  "certificate_sha256": null,
+  "backup": "required",
+  "allow_delete": false
+}

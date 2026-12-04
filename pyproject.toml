@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orsi-portable-chat"
+version = "0.1.0"
+description = "Portable desktop AI assistant for Windows"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "pydantic>=2.7,<3",
+  "openai[realtime]==2.54.0",
+  "PyYAML>=6.0.2,<7",
+  "pypdf==6.19.0",
+  "defusedxml==0.7.1",
+  "langid==1.1.6",
+  "mcp==2.3.0",
+  "ddgs==9.16.1",
+  "trafilatura==2.3.1",
+]
+
+[project.optional-dependencies]
+windows = ["PySide6>=6.7", "Pygments>=2.19,<3", "PyNaCl==1.6.2", "pywin32==312", "Pillow==12.3.0"]
+inference = ["llama-cpp-python>=0.2.80"]
+test = ["pytest>=8"]
+verification = ["playwright==1.63.0", "pywinauto==0.6.9", "psutil>=7,<8", "Pillow>=11,<13"]
+vault-prototype = ["PyNaCl==1.6.2"]
+vault = ["PyNaCl==1.6.2"]
+
+[project.scripts]
+orsi = "app.main:main"
+
+[project.urls]
+Repository = "https://github.com/poetaservus/orsi-desktop"
+Issues = "https://github.com/poetaservus/orsi-desktop/issues"
+Documentation = "https://github.com/poetaservus/orsi-desktop/blob/main/docs/README.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.conversation" = ["personalities/*.md", "personalities/*.txt"]
+"app.ui" = ["assets/sounds/*.ogg", "assets/*.svg", "assets/*.png", "assets/*.ico", "assets/fonts/*", "assets/themes/*/*.json", "assets/themes/*/*.png", "assets/themes/*/*.md", "assets/themes/*/fonts/*", "assets/themes/*/icons/*", "translations/*.qm", "translations/*.ts"]

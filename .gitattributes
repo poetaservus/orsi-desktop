@@ -1,0 +1,14 @@
+app/ui/assets/fonts/*.ttf binary
+app/ui/assets/fonts/OFL-*.txt text eol=lf
+app/ui/assets/themes/an-idea/fonts/*.ttf binary
+app/ui/assets/themes/an-idea/fonts/OFL-*.txt text eol=lf
+
+*.py text eol=lf
+*.cmd text eol=crlf
+*.ps1 text
+*.png binary
+*.ico binary
+*.ogg binary
+*.qm binary
+*.ttf binary
+tests/fixtures/tasteskill/** -text

@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "default_model_id": "Qwen314BQ4KM.gguf",
+  "profiles": [
+    {
+      "model_id": "Qwen314BQ4KM.gguf",
+      "qualification": "accepted",
+      "architecture": "qwen3",
+      "size_bytes": 9001752960,
+      "sha256": "500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0",
+      "cpu_max_tokens": 1024,
+      "configuration": {
+        "model_path": "models/Qwen314BQ4KM.gguf",
+        "context_length": 16384,
+        "minimum_context_length": 16384,
+        "maximum_context_length": 16384,
+        "cpu_context_length": 16384,
+        "context_vram_fraction": 0.8,
+        "context_free_vram_fraction": 0.9,
+        "context_model_size_multiplier": 1.1,
+        "context_fixed_reserve_mib": 1024,
+        "estimated_kv_bytes_per_token": 87040,
+        "temperature": 0.1,
+        "max_tokens": 4096,
+        "gpu_layers": -1,
+        "top_p": 0.95,
+        "top_k": 40,
+        "min_p": 0.05,
+        "repeat_penalty": 1.0,
+        "presence_penalty": 0.0,
+        "cache_type": "q8_0"
+      }
+    },
+    {
+      "model_id": "model.gguf",
+      "qualification": "load_tested",
+      "architecture": "qwen2",
+      "size_bytes": 2104932768,
+      "sha256": "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+      "cpu_max_tokens": 1024,
+      "configuration": {
+        "model_path": "models/model.gguf",
+        "context_length": 16384,
+        "minimum_context_length": 4096,
+        "maximum_context_length": 16384,
+        "cpu_context_length": 4096,
+        "context_vram_fraction": 0.8,
+        "context_free_vram_fraction": 0.9,
+        "context_model_size_multiplier": 1.2,
+        "context_fixed_reserve_mib": 1024,
+        "estimated_kv_bytes_per_token": 36864,
+        "temperature": 0.1,
+        "max_tokens": 4096,
+        "gpu_layers": -1,
+        "top_p": 0.95,
+        "top_k": 40,
+        "min_p": 0.05,
+        "repeat_penalty": 1.0,
+        "presence_penalty": 0.0,
+        "cache_type": "f16"
+      }
+    },
+    {
+      "model_id": "Qwen3VL4BInstructQ4KM.gguf",
+      "qualification": "experimental",
+      "architecture": "qwen3vl",
+      "size_bytes": 2497281664,
+      "sha256": "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a",
+      "cpu_max_tokens": 1024,
+      "configuration": {
+        "model_path": "models/Qwen3VL4BInstructQ4KM.gguf",
+        "context_length": 16384,
+        "minimum_context_length": 4096,
+        "maximum_context_length": 16384,
+        "cpu_context_length": 4096,
+        "context_vram_fraction": 0.8,
+        "context_free_vram_fraction": 0.9,
+        "context_model_size_multiplier": 1.2,
+        "context_fixed_reserve_mib": 1024,
+        "estimated_kv_bytes_per_token": 147456,
+        "temperature": 0.2,
+        "max_tokens": 4096,
+        "gpu_layers": -1,
+        "top_p": 0.9,
+        "top_k": 40,
+        "min_p": 0.0,
+        "repeat_penalty": 1.0,
+        "presence_penalty": 0.0,
+        "cache_type": "f16",
+        "vision": {
+          "projector_path": "models/mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+          "projector_size_bytes": 836180256,
+          "projector_sha256": "256f3a43bd4205ffef48d6b92715e1e70b5b0e9aef06522584967513a9985331",
+          "model_size_bytes": 2497281664,
+          "model_sha256": "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a",
+          "max_image_tokens": 4096
+        }
+      }
+    }
+  ]
+}

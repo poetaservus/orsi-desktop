@@ -1,0 +1,217 @@
+{
+  "version": "irui/0.1",
+  "title": "Weekly throughput",
+  "fallbackText": "Throughput by weekday: Mon 22, Tue 35, Wed 29, Thu 48, Fri 61, Sat 54, Sun 73. Total 322. Comparison: 14, 21, 28, 23, 39, 44, 52.",
+  "datasets": [
+    {
+      "id": "week",
+      "columns": [
+        {
+          "key": "day",
+          "label": "Day",
+          "type": "text"
+        },
+        {
+          "key": "x",
+          "label": "Index",
+          "type": "number"
+        },
+        {
+          "key": "throughput",
+          "label": "Throughput",
+          "type": "number"
+        },
+        {
+          "key": "comparison",
+          "label": "Comparison",
+          "type": "number"
+        },
+        {
+          "key": "status",
+          "label": "Status",
+          "type": "text"
+        }
+      ],
+      "rows": [
+        {
+          "day": "Mon",
+          "x": 0,
+          "throughput": 22,
+          "comparison": 14,
+          "status": "Ready"
+        },
+        {
+          "day": "Tue",
+          "x": 1,
+          "throughput": 35,
+          "comparison": 21,
+          "status": "Active"
+        },
+        {
+          "day": "Wed",
+          "x": 2,
+          "throughput": 29,
+          "comparison": 28,
+          "status": "Ready"
+        },
+        {
+          "day": "Thu",
+          "x": 3,
+          "throughput": 48,
+          "comparison": 23,
+          "status": "Active"
+        },
+        {
+          "day": "Fri",
+          "x": 4,
+          "throughput": 61,
+          "comparison": 39,
+          "status": "Ready"
+        },
+        {
+          "day": "Sat",
+          "x": 5,
+          "throughput": 54,
+          "comparison": 44,
+          "status": "Active"
+        },
+        {
+          "day": "Sun",
+          "x": 6,
+          "throughput": 73,
+          "comparison": 52,
+          "status": "Ready"
+        }
+      ]
+    }
+  ],
+  "root": {
+    "kind": "column",
+    "id": "root",
+    "children": [
+      {
+        "kind": "text",
+        "id": "intro",
+        "text": "Explore the same source data in cards, a table and a chart."
+      },
+      {
+        "kind": "grid",
+        "id": "metrics",
+        "columns": 2,
+        "children": [
+          {
+            "kind": "card",
+            "id": "totalCard",
+            "children": [
+              {
+                "kind": "metric",
+                "id": "total",
+                "label": "Total throughput",
+                "binding": {
+                  "dataset": "week",
+                  "column": "throughput",
+                  "operation": "sum"
+                },
+                "format": {
+                  "style": "number",
+                  "precision": 0
+                }
+              }
+            ]
+          },
+          {
+            "kind": "card",
+            "id": "meanCard",
+            "children": [
+              {
+                "kind": "metric",
+                "id": "mean",
+                "label": "Mean throughput",
+                "binding": {
+                  "dataset": "week",
+                  "column": "throughput",
+                  "operation": "mean"
+                },
+                "format": {
+                  "style": "number",
+                  "precision": 2
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "kind": "row",
+        "id": "filters",
+        "children": [
+          {
+            "kind": "choice",
+            "id": "status",
+            "label": "Status",
+            "dataset": "week",
+            "column": "status",
+            "options": [
+              {
+                "id": "ready",
+                "label": "Ready",
+                "value": "Ready"
+              },
+              {
+                "id": "active",
+                "label": "Active",
+                "value": "Active"
+              }
+            ]
+          },
+          {
+            "kind": "range",
+            "id": "ceiling",
+            "label": "Maximum throughput",
+            "dataset": "week",
+            "column": "throughput",
+            "minimum": 0,
+            "maximum": 100,
+            "step": 1,
+            "initial": 100
+          },
+          {
+            "kind": "toggle",
+            "id": "readyOnly",
+            "label": "Ready only",
+            "dataset": "week",
+            "column": "status",
+            "value": "Ready"
+          }
+        ]
+      },
+      {
+        "kind": "divider",
+        "id": "rule"
+      },
+      {
+        "kind": "lineChart",
+        "id": "trend",
+        "dataset": "week",
+        "x": "day",
+        "series": [
+          {
+            "column": "throughput",
+            "label": "Throughput"
+          },
+          {
+            "column": "comparison",
+            "label": "Comparison"
+          }
+        ],
+        "title": "Weekday trend"
+      },
+      {
+        "kind": "table",
+        "id": "table",
+        "dataset": "week",
+        "caption": "Source observations"
+      }
+    ]
+  }
+}

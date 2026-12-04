@@ -1,0 +1,110 @@
+name: Public Windows bootstrap
+'on':
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        distribution: [clone, zip]
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Prepare the source distribution
+        shell: powershell
+        run: |
+          $source = $env:GITHUB_WORKSPACE
+          if ('${{ matrix.distribution }}' -eq 'zip') {
+            $archive = Join-Path $env:RUNNER_TEMP 'orsi-source.zip'
+            git archive --format=zip "--output=$archive" HEAD
+            if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
+            # Keep the installed browser launchable while exercising a longer staging path.
+            $source = (Join-Path $env:RUNNER_TEMP "O.R.S.I. ZIP $([char]0xE9)$([char]0x6E2C)").PadRight(110, 'x')
+            Expand-Archive -LiteralPath $archive -DestinationPath $source
+            Set-Content -LiteralPath (Join-Path $source 'packaging/build-portable-runtime.ps1') -Stream Zone.Identifier -Value ('[ZoneTransfer]' + [Environment]::NewLine + 'ZoneId=3')
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ORSI_TEST_SOURCE=$source" -Encoding UTF8
+
+      - name: Install through ORSI.cmd
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Restricted -Force
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          if (Get-Command python, git -ErrorAction SilentlyContinue) { throw 'Unexpected launcher dependencies on PATH' }
+          $launcher = Join-Path $env:ORSI_TEST_SOURCE 'ORSI.cmd'
+          # Deliberately keep the runner's working directory for the ZIP case.
+          if ('${{ matrix.distribution }}' -eq 'zip') {
+            $first = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/d /c ORSI.cmd --verify-bootstrap' -WorkingDirectory $env:ORSI_TEST_SOURCE -WindowStyle Hidden -PassThru
+          }
+          & $launcher --verify-bootstrap
+          if ($LASTEXITCODE -ne 0) { throw 'Source bootstrap failed' }
+          if ($first) {
+            $first.WaitForExit()
+            if ($first.ExitCode -ne 0) { throw 'Concurrent source bootstrap failed' }
+          }
+          if ((Get-ExecutionPolicy -Scope Process) -ne 'Restricted') { throw 'Launcher changed the parent execution policy' }
+          $log = Join-Path $env:ORSI_TEST_SOURCE 'runtime/.bootstrap/install.log'
+          if (@(Select-String -LiteralPath $log -Pattern 'Acquiring Python').Count -ne 1) { throw 'Expected one installation' }
+
+      - name: Check reuse and failure recovery
+        shell: powershell
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $launcher = Join-Path $env:ORSI_TEST_SOURCE 'ORSI.cmd'
+          $runtime = Join-Path $env:ORSI_TEST_SOURCE 'runtime/python'
+          $marker = Join-Path $runtime '.orsi-ready.json'
+          $before = (Get-Item -LiteralPath $marker -Force).LastWriteTimeUtc
+          # Block outbound installer traffic for this process.
+          $env:HTTPS_PROXY = 'http://127.0.0.1:9'
+          $env:HTTP_PROXY = $env:HTTPS_PROXY
+          $env:ALL_PROXY = $env:HTTPS_PROXY
+          $env:NO_PROXY = ''
+          & $launcher --verify-bootstrap
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $marker -Force).LastWriteTimeUtc -ne $before) { throw 'The ready runtime was not reused' }
+          if ('${{ matrix.distribution }}' -eq 'clone') {
+            $pythonw = Join-Path $runtime 'pythonw.exe'
+            [IO.File]::WriteAllText($pythonw, 'intentionally damaged runner fixture')
+            & $launcher --verify-bootstrap
+            if ($LASTEXITCODE -eq 0 -or (Get-Item -LiteralPath $marker -Force).LastWriteTimeUtc -ne $before) { throw 'Failed repair changed the installed marker' }
+            $env:HTTPS_PROXY = $null
+            $env:HTTP_PROXY = $null
+            $env:ALL_PROXY = $null
+            & $launcher --verify-bootstrap
+            if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $marker -Force).LastWriteTimeUtc -eq $before) { throw 'Runtime did not recover on retry' }
+          }
+
+      - name: Verify launcher, retirement and history contracts
+        if: matrix.distribution == 'clone'
+        shell: powershell
+        run: |
+          Set-Location -LiteralPath $env:ORSI_TEST_SOURCE
+          $env:PIP_CONFIG_FILE = 'NUL'
+          $python = Join-Path $env:ORSI_TEST_SOURCE 'runtime/python/python.exe'
+          & $python -I -B -m pip --isolated install --disable-pip-version-check --no-deps --only-binary=:all: --require-hashes --target state/pytest-deps -r packaging/public-test.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Focused test dependencies could not be installed' }
+          & $python -I -B -c "import runpy, sys; sys.path.append('state/pytest-deps'); runpy.run_module('pytest', run_name='__main__')" tests/test_public_bootstrap.py tests/test_public_browser_runtime.py tests/test_portable_pilot_package.py::test_prebuilt_zip_keeps_the_standalone_preview_browser tests/test_retired_office_history.py tests/test_message_metadata_compatibility.py tests/test_skill_installer.py::test_portable_launcher_preserves_caller_relative_paths_and_exit_code --basetemp state/pytest-ci
+          if ($LASTEXITCODE -ne 0) { throw 'Focused regression tests failed' }
+          $ignored = @('runtime/python/python.exe', 'runtime/.bootstrap/install.log', 'runtime/.bootstrap/work-sentinel/python.tar.gz', 'profiles/ci-profile', 'state/profile_locator_v1.json', 'config/credentials.json', '.env')
+          git check-ignore -v -- $ignored
+          if ($LASTEXITCODE -ne 0 -or (git check-ignore -- $ignored | Measure-Object).Count -ne $ignored.Count) { throw 'Generated files are eligible for commit' }
+
+      - name: Show installer diagnostics on failure
+        if: failure()
+        shell: powershell
+        run: |
+          if ($env:ORSI_TEST_SOURCE) {
+            $log = Join-Path $env:ORSI_TEST_SOURCE 'runtime/.bootstrap/install.log'
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 80 }
+          }

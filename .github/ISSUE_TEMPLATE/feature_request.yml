@@ -1,0 +1,10 @@
+name: Feature request
+description: Describe a workflow you would like O.R.S.I. to support.
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Workflow and desired outcome
+      description: Describe the problem using synthetic examples.
+    validations:
+      required: true

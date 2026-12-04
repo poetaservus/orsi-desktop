@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "api": "responses",
+  "provider_name": "OpenAI",
+  "base_url": "https://api.openai.com/v1",
+  "api_key_environment": "OPENAI_API_KEY",
+  "default_model": "gpt-6.1-sol",
+  "profiles": [
+    {
+      "id": "gpt-6-luna",
+      "context_length": 1050000,
+      "max_input_tokens": 922000,
+      "max_output_tokens": 128000,
+      "reasoning_effort": "none",
+      "temperature": 0.1,
+      "qualified": false
+    },
+    {
+      "id": "gpt-6.1-sol",
+      "context_length": 1050000,
+      "max_input_tokens": 1045904,
+      "max_output_tokens": 4096,
+      "reasoning_effort": "medium",
+      "temperature": null,
+      "qualified": false
+    }
+  ],
+  "timeout_seconds": 1800,
+  "max_retries": 0,
+  "default_mode": "local",
+  "fallback_to_local": false
+}
