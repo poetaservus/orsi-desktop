@@ -13,6 +13,12 @@ class DeveloperToolsError(ValueError):
     pass
 
 
+def virtualenv_complete(root):
+    required = ("virtualenv/__main__.py", "distlib/__init__.py", "filelock/__init__.py",
+                "platformdirs/__init__.py", "virtualenv/seed/wheels/embed/pip-25.1.1-py3-none-any.whl")
+    return all((root / name).is_file() for name in required)
+
+
 def _public(path):
     return not any(part.lower() in {"__pycache__", ".git", ".ssh", ".cache", ".env", ".npmrc",
                                    ".gitconfig", ".git-credentials", "gitconfig", "credentials"}
@@ -34,9 +40,7 @@ def developer_payload(root, *, require_python=False):
     python = bundled / "python"
     virtualenv = bundled / "virtualenv"
     if require_python or python.exists() or virtualenv.exists():
-        required = ("virtualenv/__main__.py", "distlib/__init__.py", "filelock/__init__.py",
-                    "platformdirs/__init__.py", "virtualenv/seed/wheels/embed/pip-25.1.1-py3-none-any.whl")
-        if not complete(python) or not all((virtualenv / name).is_file() for name in required):
+        if not complete(python) or not virtualenv_complete(virtualenv):
             raise DeveloperToolsError(
                 "Portable project Python is incomplete. Run packaging/build-developer-python.ps1 before deploying.")
         paths.extend(_directory(python, "runtime/development-tools/python"))

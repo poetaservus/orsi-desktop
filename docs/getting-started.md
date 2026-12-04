@@ -31,9 +31,7 @@ For CPU or CUDA inference, close the app and run the reviewed builder from the s
 
 ## Deploy a portable node
 
-Project virtual environments and portable node deployment use a separate developer Python. Install it once from the source checkout after the desktop has finished its initial setup:
-
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\build-developer-python.ps1
+Deployment prepares portable project Python and virtualenv on demand and reuses the app’s bundled Git. If bundled Git is missing, deployment downloads the pinned MinGit release. The first export may need internet access to NuGet, PyPI, or GitHub.
 
 In **Settings → Personal profile**, select **Deploy portable node…** and choose a new destination folder. Choose a fresh node for an empty profile, or explicitly select the current profile to bring its data with you. Launch `ORSI.cmd` from the exported folder. A prepared node includes its application runtime and can start offline. Cloud inference still needs network access and provider credentials.
 

@@ -187,7 +187,7 @@ def _browser_payload(root):
     return paths
 
 
-def _payload(root, include_models):
+def _payload(root, include_models, *, token=None, progress=None):
     paths = []
     for name in ("app/main.py", "app/__init__.py"):
         files.ordinary(root / name)
@@ -217,6 +217,10 @@ def _payload(root, include_models):
                  for path, size in _tree(python, keep=lambda p: _runtime_keep(p, include_models)))
     paths.extend(_browser_payload(root))
     try:
+        if token is not None:
+            from app.portable.provision import prepare_developer_tools
+
+            prepare_developer_tools(root, token, progress)
         paths.extend(developer_payload(root, require_python=True))
     except DeveloperToolsError as error:
         raise DeploymentError(str(error)) from None
@@ -326,7 +330,7 @@ def deploy_node(manager, destination, *, include_profile=True, include_models=No
             raise DeploymentError("Unlock or open your profile before including it in a node.")
         session.require_active()
     progress(0, "Preparing node…")
-    payload = _payload(manager.application_root, include_models)
+    payload = _payload(manager.application_root, include_models, token=token, progress=progress)
     payload.extend(_workspace_payload(manager.application_root, include_profile))
     if len({name for _, name, _ in payload}) != len(payload):
         raise DeploymentError("The source payload contains duplicate application files.")

@@ -56,9 +56,10 @@ def repair_environments(root):
     return repaired
 
 
-def install(root, *, archive=None):
+def install(root, *, archive=None, destination=None):
     from app.vault.files import ordinary
-    target = Path(root).absolute() / "runtime/development-tools/python"
+    target = (Path(destination).absolute() if destination is not None
+              else Path(root).absolute() / "runtime/development-tools/python")
     ordinary(target)
     if target.exists():
         if not complete(target):
