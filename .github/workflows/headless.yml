@@ -85,7 +85,7 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $marker -Force).LastWriteTimeUtc -eq $before) { throw 'Runtime did not recover on retry' }
           }
 
-      - name: Verify launcher, retirement and history contracts
+      - name: Verify launcher, deployment and history contracts
         if: matrix.distribution == 'clone'
         shell: powershell
         run: |
@@ -94,7 +94,7 @@ jobs:
           $python = Join-Path $env:ORSI_TEST_SOURCE 'runtime/python/python.exe'
           & $python -I -B -m pip --isolated install --disable-pip-version-check --no-deps --only-binary=:all: --require-hashes --target state/pytest-deps -r packaging/public-test.lock
           if ($LASTEXITCODE -ne 0) { throw 'Focused test dependencies could not be installed' }
-          & $python -I -B -c "import runpy, sys; sys.path.append('state/pytest-deps'); runpy.run_module('pytest', run_name='__main__')" tests/test_public_bootstrap.py tests/test_public_browser_runtime.py tests/test_portable_pilot_package.py::test_prebuilt_zip_keeps_the_standalone_preview_browser tests/test_retired_office_history.py tests/test_message_metadata_compatibility.py tests/test_skill_installer.py::test_portable_launcher_preserves_caller_relative_paths_and_exit_code --basetemp state/pytest-ci
+          & $python -I -B -c "import runpy, sys; sys.path.append('state/pytest-deps'); runpy.run_module('pytest', run_name='__main__')" tests/test_public_bootstrap.py tests/test_public_browser_runtime.py tests/test_portable_deployment.py::test_portable_deployment_imports_before_settings tests/test_portable_pilot_package.py::test_prebuilt_zip_keeps_the_standalone_preview_browser tests/test_retired_office_history.py tests/test_message_metadata_compatibility.py tests/test_skill_installer.py::test_portable_launcher_preserves_caller_relative_paths_and_exit_code --basetemp state/pytest-ci
           if ($LASTEXITCODE -ne 0) { throw 'Focused regression tests failed' }
           $ignored = @('runtime/python/python.exe', 'runtime/.bootstrap/install.log', 'runtime/.bootstrap/work-sentinel/python.tar.gz', 'profiles/ci-profile', 'state/profile_locator_v1.json', 'config/credentials.json', '.env')
           git check-ignore -v -- $ignored

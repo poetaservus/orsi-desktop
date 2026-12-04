@@ -3,8 +3,6 @@ from dataclasses import dataclass
 from hashlib import file_digest
 from pathlib import Path
 
-from app.settings.paths import PATHS
-
 
 @dataclass(frozen=True)
 class SpeechPack:
@@ -47,7 +45,12 @@ PACKS = {
 }
 
 
-def model_files(model_id: str, root: Path = PATHS.models / "stt"):
+def model_files(model_id: str, root: Path | None = None):
+    if root is None:
+        # Cloud settings import the speech model identifiers during initialization.
+        from app.settings.paths import PATHS
+
+        root = PATHS.models / "stt"
     return {name: root / model_id / name for name in PACKS[model_id].files}
 
 

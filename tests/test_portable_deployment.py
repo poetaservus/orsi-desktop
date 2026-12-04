@@ -1,6 +1,8 @@
 """Deployment preserves the live source and verifies a complete relocatable copy."""
 import json
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -78,6 +80,22 @@ def preserved(manager):
 def assert_preserved(manager, before):
     assert preserved(manager) == before and manager.active
     assert not list(manager.application_root.parent.glob(".orsi-node-*.partial"))
+
+
+def test_portable_deployment_imports_before_settings():
+    root = Path(__file__).resolve().parents[1]
+    program = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import app.portable.deployment
+from app.settings.paths import PATHS
+from app.voice.models import ENGLISH_PACK, model_files
+
+assert model_files(ENGLISH_PACK) == model_files(ENGLISH_PACK, PATHS.models / 'stt')
+"""
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(root)],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
 
 
 def test_standalone_python_exports_without_source_install_markers(source):
