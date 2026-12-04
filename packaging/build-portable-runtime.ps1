@@ -23,6 +23,7 @@ $coreFiles = @("python.exe", "pythonw.exe", "python312.dll", "python3.dll",
 $pipOptions = @("--disable-pip-version-check", "--no-cache-dir", "--no-input",
     "--keyring-provider", "disabled", "--index-url", "https://pypi.org/simple",
     "--retries", "3", "--timeout", "30", "--progress-bar", "off")
+$stagingNamePattern = '^(?:w-[a-z0-9]{8}\.[a-z0-9]{3}|work-[a-f0-9]{32})$'
 
 function Assert-PlainPath([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
@@ -162,7 +163,7 @@ function Enter-InstallLock {
 function Remove-Staging([string]$Path) {
     $fullPath = [IO.Path]::GetFullPath($Path)
     if ([IO.Path]::GetDirectoryName($fullPath) -ne $bootstrapRoot -or
-        [IO.Path]::GetFileName($fullPath) -cnotmatch '^work-[a-f0-9]{32}$') {
+        [IO.Path]::GetFileName($fullPath) -cnotmatch $stagingNamePattern) {
         throw "Unsafe bootstrap cleanup target."
     }
     Assert-PlainPath $bootstrapRoot
@@ -226,7 +227,11 @@ function Install-Runtime([string]$Flavor, [string]$Fingerprint) {
         throw "Free at least $([int]($minimum / 1GB)) GB on the drive containing O.R.S.I., then retry."
     }
 
-    $work = Join-Path $bootstrapRoot ("work-" + [guid]::NewGuid().ToString("N"))
+    # Keep wheel paths below legacy Windows path limits in nested source folders.
+    $work = Join-Path $bootstrapRoot ("w-" + [IO.Path]::GetRandomFileName())
+    if (Get-Item -LiteralPath $work -Force -ErrorAction SilentlyContinue) {
+        throw "The temporary setup folder already exists. Open ORSI.cmd to retry."
+    }
     $stage = Join-Path $work "python"
     $python = Join-Path $stage "python.exe"
     $archive = Join-Path $work "python.tar.gz"
@@ -383,8 +388,9 @@ try {
         Write-Step "Preparing O.R.S.I..."
         # Interrupted runs have a unique directory. A later run can work even if
         # a child process still holds a file from the previous attempt.
-        foreach ($item in (Get-ChildItem -LiteralPath $bootstrapRoot -Filter "work-*" -Directory -Force)) {
-            if ($item.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-1) -and
+        foreach ($item in (Get-ChildItem -LiteralPath $bootstrapRoot -Filter "w*-*" -Directory -Force)) {
+            if ($item.Name -cmatch $stagingNamePattern -and
+                $item.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-1) -and
                 -not [IO.Directory]::Exists((Join-Path $item.FullName "previous-python")) -and
                 -not [IO.Directory]::Exists((Join-Path $item.FullName "previous-server"))) {
                 try { Remove-Staging $item.FullName } catch { Write-InstallLog "Could not remove an abandoned setup directory." }

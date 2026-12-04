@@ -33,7 +33,7 @@ if errorlevel 1 goto failed
 exit /b 0
 
 :failed
-echo O.R.S.I. could not start. Extract the complete source ZIP before running ORSI.cmd.
+echo O.R.S.I. could not start. Review any error shown above.
 echo Setup log, if setup could write it: "%ORSI_ROOT%runtime\.bootstrap\install.log"
 pause
 exit /b 1
