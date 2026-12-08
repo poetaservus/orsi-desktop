@@ -1,11 +1,33 @@
 # Customer confidentiality architecture
 
-O.R.S.I. uses the active conversation as the application boundary for customer context. A selected working directory confines structured file operations to the workspace and remains subject to the configured host-read policy. Cloud chat, public research and Live voice are separate recipients.
+O.R.S.I. uses the conversation’s processing scope and active workspace to
+determine which context can be reused. Structured file operations are confined
+to the selected workspace and remain subject to the configured host-access
+policy. Cloud chat, public research and Live voice are separate recipients.
 
 ## Conversation and workspace
 
-Selecting a different working folder opens a separate conversation and archives any populated conversation. Switching to Cloud also separates conversation history and drafts. Switching to Local
-can retain the unsent draft of an empty conversation, with no new external processing. Open an archive to view it or continue under its saved recipient. Older archives with unknown recipient provenance can be viewed and continued locally. To process a historical source in Cloud, start a new chat and explicitly attach a reviewed copy.
+Changing the selected working folder opens a separate conversation by default
+and archives populated history. With **Keep chat when changing folders**
+enabled, the conversation ID and transcript stay in place and the store records
+where the new workspace’s context starts. Ordinary model requests, automatic
+attachment and image reuse, and the model’s `conversation.read_turn` tool use
+the current workspace’s messages. When viewing an archived chat, a folder picked
+with this setting enabled applies when you next send in that chat.
+
+An explicit text request about an earlier workspace can supply one matching
+exchange for a single reply. O.R.S.I. selects the exchange locally, checks the
+existing processing scope, and screens Cloud-bound text for recognizable
+credentials. The selected exchange is supplied as plain text. Attachment
+references, tool results and provider replay are excluded. If the topic does
+not identify a unique exchange, O.R.S.I. asks for more detail.
+
+Switching to Cloud separates conversation history and drafts. Switching to Local
+can retain the unsent draft of an empty conversation, with no new external
+processing. Open an archive to view it or continue under its saved recipient.
+Older archives with unknown recipient provenance can be viewed and continued
+locally. To process historical material with a new Cloud recipient, start a new
+chat and explicitly attach a reviewed copy.
 
 The saved processing scope binds Local or the configured Cloud provider, endpoint, available organization and project routing, and an opaque credential identity. An encrypted saved credential uses its vault record version. A session-only credential uses an activation identifier that lasts for that backend connection. Changing models within an authorized connection preserves conversation continuity. Replacing a credential requires a new chat and a fresh submission of reviewed sources. Historical messages and attachments stay available in the original archive. Older Cloud archives with endpoint-only authorization also require a fresh submission. Session-only Cloud archives require fresh submission after their activation ends. Use distinct encrypted profiles when accounts or customers require independent data stores.
 

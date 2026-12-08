@@ -2129,13 +2129,22 @@ class MainWindow(QMainWindow):
                     self._live_voice.reset_chat()
                 self._view_directory = directory
             elif self._browsing_history:
-                self.service.new_session(preserve_history=True, directory=directory)
-                self._show_new_scope("Workspace changed. This is a separate chat.", keep_ptt=True)
+                settings = getattr(self.service, "workspace_switch_settings", None)
+                if getattr(settings, "keep_chat_on_workspace_change", False):
+                    self._view_directory = directory
+                    self._view_directory_changed = True
+                    self._refresh_after_workspace_switch(deferred=True)
+                else:
+                    self.service.new_session(preserve_history=True, directory=directory)
+                    self._show_new_scope(keep_ptt=True)
             else:
                 previous_session = self.service.store.session_id
+                previous_directory = self.service.selected_directory
                 self.service.select_directory(directory)
                 if previous_session != self.service.store.session_id:
-                    self._show_new_scope("Workspace changed. This is a separate chat.", keep_ptt=True)
+                    self._show_new_scope(keep_ptt=True)
+                elif previous_directory != self.service.selected_directory:
+                    self._refresh_after_workspace_switch()
         except (OSError, ValueError, RuntimeError) as exc:
             self._attachment_notice(str(exc))
             return
@@ -2143,6 +2152,22 @@ class MainWindow(QMainWindow):
         self._update_context_window()
         self.input.setFocus()
 
+    def _refresh_after_workspace_switch(self, *, deferred=False):
+        if self._live_selected:
+            self._close_voice_view()
+        if self._live_voice is not None:
+            self._live_voice.reset_chat()
+        self._clear_question_form()
+        self.skill_picker.clear_selection()
+        self._refresh_attachment_composer()
+        if deferred:
+         return
+
+        if self._view_paged:
+         self._view_directory = self.service.selected_directory
+         self._view_latest = None
+         self._history_cursor = self.service.store.history_cursor_before(self._history_oldest_key)
+         self.earlier_messages.setVisible(self._history_cursor is not None)
     def _pick_directory(self):
         if (self.thread is not None or self._settings_busy
                 or getattr(self, "_closing", False)):
@@ -2564,9 +2589,11 @@ class MainWindow(QMainWindow):
         self._submitted_draft = None
 
     def _latest_questions(self):
+        if self._view_directory_changed:
+            return None, None
         store = getattr(self.service, "store", None)
         history = getattr(store, "visible_messages", None)
-        messages = [] if self._browsing_history else history() if callable(history) else []
+        messages = [] if self._browsing_history else history(current_workspace_only=True) if callable(history) else []
         latest = self._view_latest if self._browsing_history else messages[-1] if messages else None
         batch = getattr(latest, "question_batch", None)
         if batch is None or latest.role != "assistant" or latest.stopped:
@@ -3171,7 +3198,7 @@ class MainWindow(QMainWindow):
         if self.chat.generation_frame is None and self.chat._active_timeline is not None:
             self.chat.activity_label.setVisible(not isinstance(sentence, ProgressPhase))
 
-    def _show_new_scope(self, notice, *, keep_ptt=False):
+    def _show_new_scope(self, notice=None, *, keep_ptt=False):
         # Use the ordinary new-chat UI, then adopt the already created session.
         preserve_ptt = keep_ptt and self._voice_view_active and not self._live_selected
         if not preserve_ptt:
@@ -3180,8 +3207,8 @@ class MainWindow(QMainWindow):
         self._pending_new_chat = False
         self._view_session_id = self.service.store.session_id
         self._refresh_directory_composer()
-        self._attachment_notice(notice)
-
+        if notice:
+            self._attachment_notice(notice)
     def create_new_session(self, *, preserve_ptt=False) -> None:
         if self.thread is not None or self._settings_busy or getattr(self, "_closing", False):
             return
@@ -3415,7 +3442,11 @@ class MainWindow(QMainWindow):
         self._view_session_id = result["session_id"]
         self._view_paged = True
         self._view_directory_changed = False
-        self._view_latest = result["messages"][-1] if result["messages"] else None
+        self._view_latest = (
+            result["messages"][-1]
+            if result["messages"] and result.get("latest_in_current_workspace", False)
+            else None
+        )
         directory = result.get("working_directory")
         self._view_directory = Path(directory) if isinstance(directory, str) and directory else None
         self._history_cursor = result["next_cursor"]

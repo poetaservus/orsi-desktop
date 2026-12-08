@@ -25,7 +25,7 @@ from tests.test_live_voice import delegate, harness, live_media, live_window, qt
 from tests.test_local_document_input import DocumentRecorder
 from tests.test_t3_orchestration import Replay, call
 from tests.test_web_tools import Response, fake_connections
-
+from tests.test_openai_phase1 import response
 
 A = "CSAI-FICTIONAL-POLICY-A"
 B = "CSAI-FICTIONAL-POLICY-B"
@@ -103,6 +103,85 @@ def test_folder_change_isolates_cloud_context_and_reattachment_is_explicit(tmp_p
         assert service.selected_directory == first
         assert service.run(f"Continue the restored case {A}.") == "Done"
         assert B not in json.dumps(requests[-1])
+    finally:
+        service.shutdown()
+
+def test_same_chat_workspace_switch_isolates_cloud_context(tmp_path, native_sdk):
+    cloud, counts, requests, _ = native_sdk()
+    service = ConversationService(cloud, ConversationStore(tmp_path / "chat.json"))
+    first = tmp_path / "customer-a"
+    second = tmp_path / "customer-b"
+    first.mkdir()
+    second.mkdir()
+
+    try:
+        service.select_keep_chat_on_workspace_change(True)
+        service.select_directory(first)
+        service.run(f"Review {A}.", attachments=[source(service, A)])
+        original_id = service.store.session_id
+        original_messages = service.store.messages()
+
+        service.select_directory(second)
+        assert service.store.session_id == original_id
+        assert service.store.messages() == original_messages
+        assert service.selected_directory == second.resolve()
+
+        count_start, request_start = len(counts), len(requests)
+        service.run(f"Review {B}.", attachments=[source(service, B)])
+
+        new_counts = counts[count_start:]
+        new_requests = requests[request_start:]
+        assert new_counts and new_requests
+        for body in new_counts + new_requests:
+            sent = json.dumps(body)
+            assert A not in sent
+            assert first.name not in sent
+            assert [item["filename"] for item in inputs(body, "input_file")] == [f"{B}.txt"]
+
+        final_request = json.dumps(new_requests[-1])
+        assert second.name in final_request
+        assert f"Review {B}." in final_request
+    finally:
+        service.shutdown()
+
+
+def test_explicit_workspace_recall_is_limited_to_one_request(tmp_path, native_sdk):
+    cloud, _, requests, _ = native_sdk(payloads=[
+        response("The archive decision was ARCHIVE-RECALL-MARKER.", id="resp_archives"),
+        response("The log decision was LOG-RECALL-MARKER.", id="resp_logs"),
+        response("I found the earlier log decision.", id="resp_recall"),
+        response("I can help with the current workspace.", id="resp_current"),
+    ])
+    store = ConversationStore(tmp_path / "chat.json")
+    service = ConversationService(cloud, store)
+    first, second = tmp_path / "workspace-a", tmp_path / "workspace-b"
+    first.mkdir()
+    second.mkdir()
+
+    try:
+        service.select_keep_chat_on_workspace_change(True)
+        service.select_directory(first)
+        service.run("Should we use Zstandard for archives?")
+        service.run("Should we use Zstandard for logs?", attachments=[source(service, A)])
+        service.select_directory(second)
+
+        question = "What did we decide about Zstandard logs in the previous workspace?"
+        service.run(question)
+        recall_body = json.dumps(requests[-1])
+        assert "LOG-RECALL-MARKER" in recall_body
+        assert "ARCHIVE-RECALL-MARKER" not in recall_body
+        assert not inputs(requests[-1], "input_file")
+        assert store.messages()[-2]["content"] == question
+        assert store.turns()[-1].provider_responses == []
+
+        ordinary_question = "Outline the work for the current workspace."
+        service.run(ordinary_question)
+        ordinary_body = json.dumps(requests[-1])
+        assert ordinary_question in ordinary_body
+        assert second.name in ordinary_body
+        assert "LOG-RECALL-MARKER" not in ordinary_body
+        assert "ARCHIVE-RECALL-MARKER" not in ordinary_body
+        assert not inputs(requests[-1], "input_file")
     finally:
         service.shutdown()
 

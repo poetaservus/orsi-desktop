@@ -197,7 +197,7 @@ class ConversationWorker(QObject):
                 if self.resume_session_id != self.service.store.session_id:
                     self.service.restore_session(self.resume_session_id)
                 if self.working_directory_changed and self.service.selected_directory != self.working_directory:
-                    self.service.select_directory(self.working_directory)
+                    self.service.select_directory(self.working_directory, keep_pending_chat=True)
             kwargs = {}
             if self.voice_cancellation is not None:
                 kwargs["cancellation_source"] = self.voice_cancellation

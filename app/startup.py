@@ -300,6 +300,7 @@ def build_application(
                 skill_registry = SkillRegistry()
             skill_registry.discover()
             from app.settings.interactive import InteractiveSettings
+            from app.settings.workspace_switch import WorkspaceSwitchSettings
             service = ConversationService(
                 inference,
                 store,
@@ -316,6 +317,9 @@ def build_application(
                 agent_error=agent_error,
                 web_settings=web_settings if agent_runtime is not None else None,
                 interactive_settings=InteractiveSettings(JsonStore(state / "interactive_responses_v1.json")),
+                workspace_switch_settings=WorkspaceSwitchSettings(
+                    JsonStore(state / "workspace_switch_v1.json")
+                ),
                 voice_settings=VoiceSettings(
                     JsonStore(state / "voice_preferences_v2.json"), session=profile_session,
                     legacy_store=JsonStore(state / "voice_preferences_v1.json")),

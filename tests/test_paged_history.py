@@ -315,7 +315,63 @@ def test_choosing_workspace_while_browsing_opens_a_separate_chat(app, tmp_path, 
     finally:
         window.close()
         service.shutdown()
+@pytest.mark.parametrize("turn_off_before_send", [False, True], ids=["on", "turned-off"])
+def test_archived_chat_resumes_with_selected_workspace(app, tmp_path, monkeypatch, turn_off_before_send):
+    store = ConversationStore(tmp_path / "chat.json")
+    model = RecordingInference("First workspace reply.")
+    service = ConversationService(model, store)
+    first = tmp_path / "workspace-a"
+    second = tmp_path / "workspace-b"
+    first.mkdir()
+    second.mkdir()
 
+    service.select_directory(first)
+    old_request = "Review the first workspace."
+    service.run(old_request)
+    archived_id = store.session_id
+    service.new_session(preserve_history=True)
+    service.run("An unrelated active conversation.")
+    active_id = store.session_id
+    service.select_keep_chat_on_workspace_change(True)
+
+    window = MainWindow(service, "workspace")
+    monkeypatch.setattr(window.notifications, "notify", lambda *_: None)
+    window.show()
+    try:
+        window._open_conversation(archived_id)
+        wait_for(lambda: window.thread is None and window._history_list_thread is None)
+        original_bands = tuple(window.chat._messages)
+        assert original_bands
+
+        window._select_directory(second)
+
+        assert window._view_session_id == archived_id
+        assert store.session_id == active_id
+        assert tuple(window.chat._messages) == original_bands
+        assert window.directory_badge.toolTip() == str(second.resolve())
+        assert window.attachment_hint.isHidden()
+        if turn_off_before_send:
+            window.settings_button.click()
+            assert window.workspace_switch_toggle.isChecked()
+            window.workspace_switch_toggle.click()
+            assert service.workspace_switch_settings.keep_chat_on_workspace_change is False
+            window.settings_panel.hide()
+            assert window.directory_badge.toolTip() == str(second.resolve())
+        new_request = "Review the second workspace."
+        window.input.setPlainText(new_request)
+        assert window.submit()
+        wait_for(lambda: window.thread is None and window._history_list_thread is None)
+
+        assert store.session_id == archived_id
+        assert service.selected_directory == second.resolve()
+        assert window.directory_badge.toolTip() == str(second.resolve())
+        assert [m["content"] for m in store.messages() if m["role"] == "user"] == [
+            old_request, new_request,
+        ]
+        assert all(old_request not in m["content"] for m in model.calls[-1])
+    finally:
+        window.close()
+        service.shutdown()
 
 def test_browsed_question_answers_resume_the_selected_chat(app, tmp_path, monkeypatch):
     from app.conversation.questions import Question, QuestionBatch
@@ -347,6 +403,48 @@ def test_browsed_question_answers_resume_the_selected_chat(app, tmp_path, monkey
         assert not any(message.get("content") == "Unrelated conversation" for message in model.calls[-1])
     finally:
         window.close()
+        service.shutdown()
+
+def test_archived_chat_keeps_old_question_without_reopening_form(app, tmp_path):
+    from app.conversation.questions import Question, QuestionBatch
+
+    batch = QuestionBatch(
+        version=1, questions=(Question(id="q", title="Which comparison?", kind="text"),)
+    )
+    intro = "Let's choose a comparison."
+    model = RecordingInference(f"{intro}\n\n```orsi_questions\n{batch.model_dump_json()}\n```")
+    store = ConversationStore(tmp_path / "chat.json")
+    service = ConversationService(model, store)
+    first, second = tmp_path / "workspace-a", tmp_path / "workspace-b"
+    first.mkdir()
+    second.mkdir()
+    window = None
+
+    try:
+        service.select_directory(first)
+        service.run("Help choose a comparison for the supplied project")
+        assert store.has_pending_questions()
+
+        service.select_keep_chat_on_workspace_change(True)
+        service.select_directory(second)
+        assert not store.has_pending_questions()
+        archived_id = store.session_id
+        service.new_session(preserve_history=True)
+
+        page = store.read_session_page(archived_id)
+        assert page["latest_in_current_workspace"] is False
+        assert page["messages"][-1].question_batch is not None
+
+        window = MainWindow(service, "archived question")
+        window.show()
+        window._open_conversation(archived_id)
+        wait_for(lambda: window.thread is None and window._history_list_thread is None)
+        assert window._view_session_id == archived_id
+        assert any(intro in str(message._content) for message in window.chat._messages)
+        assert window._question_panel is None
+    finally:
+        if window is not None:
+            window.close()
         service.shutdown()
 
 

@@ -145,7 +145,7 @@ def test_picker_label_draft_cancel_replace_and_clear(windows, tmp_path, monkeypa
     choose(window, project, monkeypatch)
     assert window.service.selected_directory == project
     assert not window.input.toPlainText()
-    assert "separate chat" in window.attachment_hint.toolTip()
+    assert window.attachment_hint.isHidden()
     window.attachment_hint.hide()
     window._refresh_attachment_composer()
     assert not window.directory_badge.isHidden() and window.composer.height() == 110
@@ -181,6 +181,32 @@ def test_picker_label_draft_cancel_replace_and_clear(windows, tmp_path, monkeypa
     assert window.service._model_request().messages[0] == baseline
 
 
+def test_picker_keeps_chat_and_updates_badge_when_enabled(windows, tmp_path, monkeypatch):
+    window = windows()
+    first = tmp_path / "workspace-a"
+    second = tmp_path / "workspace-b"
+    first.mkdir()
+    second.mkdir()
+
+    window.service.select_keep_chat_on_workspace_change(True)
+    choose(window, first, monkeypatch)
+    window.input.setPlainText("Review the first workspace.")
+    window.submit()
+    wait_for(lambda: window.thread is None)
+
+    chat_id = window.service.store.session_id
+    original_bands = tuple(window.chat._messages)
+    assert original_bands
+
+    choose(window, second, monkeypatch)
+
+    assert window.service.store.session_id == chat_id
+    assert tuple(window.chat._messages) == original_bands
+    assert window.service.selected_directory == second.resolve()
+    assert not window.directory_badge.isHidden()
+    assert window.directory_badge.label.text() == second.name
+    assert window.directory_badge.toolTip() == str(second.resolve())
+    assert window.attachment_hint.isHidden()
 def test_folder_label_elides_and_coexists_with_attachments(windows, tmp_path, monkeypatch):
     window = windows()
     path = tmp_path / ("a long working project name " * 5).strip()

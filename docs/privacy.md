@@ -15,11 +15,24 @@ the HTTP fallback. The API receives a cache correlation key for generation reque
 O.R.S.I. sends the Responses request with storage disabled. Provider retention depends
 on the provider and account configuration.
 
-Switching to Cloud opens a separate conversation. Switching to Local keeps an
-unsent draft in an empty conversation. Switching a populated conversation or
-changing the selected working folder separates its context. Existing chats
-remain available for review. Start a new chat and reattach a reviewed copy when you
-want to authorize a historical document for a new recipient or workspace.
+Switching to Cloud opens a separate conversation. Switching to Local can keep an
+unsent draft in an empty conversation. Changing between Local and Cloud in a
+populated conversation separates its context.
+
+Changing the working folder opens a separate chat by default. Turn on
+**Keep chat when changing folders** in General settings to keep the transcript
+visible and start fresh model context for the new folder.
+
+To recall earlier workspace text, ask directly and name the topic. For example,
+“What did we decide about caching in the previous workspace?” O.R.S.I. searches
+earlier messages locally. A unique match can supply one earlier exchange for the
+requested reply. In Cloud mode, that text goes to the selected provider under
+the conversation’s existing recipient settings. The visible reply becomes part
+of the current workspace’s conversation history.
+
+To reuse an earlier file or image, explicitly attach a reviewed copy. To send
+historical material to a new recipient, start a new chat and attach the sources
+you want that recipient to process.
 
 Replacing the Cloud credential requires that fresh submission even when the provider
 and endpoint stay the same. To use only the text and files you are about to send,

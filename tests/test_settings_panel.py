@@ -20,7 +20,9 @@ from app.ui.settings_layout import SettingsButton
 from app.ui.theme_runtime import theme_color
 from app.settings.personality import PersonalitySettings
 from app.settings.response_language import ResponseLanguageSettings
-
+from app.conversation.orchestrator import ConversationService
+from app.conversation.store import ConversationStore
+from app.settings.workspace_switch import WorkspaceSwitchSettings
 
 @pytest.fixture(scope="module")
 def app():
@@ -367,6 +369,42 @@ def test_tool_approval_switch_persists_and_preserves_other_preferences_and_draft
     finally:
         restored.close()
 
+
+
+def test_workspace_switch_saves_and_reopens_checked(app, tmp_path):
+    path = tmp_path / "workspace_switch_v1.json"
+
+    def make_window(chat_name):
+        service = ConversationService(
+            object(),
+            ConversationStore(tmp_path / chat_name),
+            workspace_switch_settings=WorkspaceSwitchSettings(JsonStore(path)),
+        )
+        return MainWindow(service, "TEST")
+
+    window = make_window("first-chat.json")
+    try:
+        window.show()
+        window.settings_button.click()
+        app.processEvents()
+
+        toggle = window.workspace_switch_toggle
+        assert toggle.isEnabled()
+        assert not toggle.isChecked()
+        assert not path.exists()
+
+        toggle.click()
+
+        assert toggle.isChecked()
+        assert JsonStore(path).load()["keep_chat_on_workspace_change"] is True
+    finally:
+        window.close()
+
+    reopened = make_window("second-chat.json")
+    try:
+        assert reopened.workspace_switch_toggle.isChecked()
+    finally:
+        reopened.close()
 
 @pytest.mark.parametrize("theme", ["original", "conformist"])
 def test_switch_tracks_distinguish_states_without_a_focus_outline(app, theme):

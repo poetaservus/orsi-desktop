@@ -367,7 +367,7 @@ def test_voice_controls_stay_centered_and_exit_becomes_stop(voice, monkeypatch, 
     assert 0 < gap <= 10
     assert abs(badge.mapTo(window, badge.rect().center()).y() - plus.mapTo(window, plus.rect().center()).y()) <= 1
     assert_voice_bottom_centered(window)
-    assert "separate chat" in window.attachment_hint.toolTip()
+    assert window.attachment_hint.isHidden()
     window.attachment_hint.hide()
     window._refresh_attachment_composer()
     initial_height = window.composer.height()

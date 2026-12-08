@@ -19,7 +19,7 @@ from app.ui.theme_settings import ThemeControls
 from app.ui.font_settings import FontControls
 from app.ui.settings_layout import SettingsPage, settings_group, settings_row
 from app.ui.profile_layout import FeedbackLabel
-
+from app.vault.types import VaultError
 
 _APP_VERSION = "v0.4.0-dev"
 
@@ -311,6 +311,44 @@ class SettingsPanel(QFrame):
                 window.interactive_response_toggle.blockSignals(False)
                 self.interactive_feedback.setText(ui_text('Interactive responses could not be changed. Finish the current request and try again.'))
         window.interactive_response_toggle.toggled.connect(select_interactive)
+        window.workspace_switch_toggle = NotificationSwitch(self)
+        window.workspace_switch_toggle.setAccessibleName(
+            ui_text("Keep chat when changing folders")
+        )
+        window.workspace_switch_toggle.setAccessibleDescription(ui_text(
+            "Keep the transcript and start fresh model context when you change folders."
+            " When off, changing folders opens a separate chat."
+        ))
+        window.workspace_switch_toggle.use_description_as_tooltip()
+
+        workspace_settings = getattr(window.service, "workspace_switch_settings", None)
+        window.workspace_switch_toggle.setChecked(
+            bool(getattr(workspace_settings, "keep_chat_on_workspace_change", False))
+        )
+        self._row(
+            general, ui_text("Keep chat when changing folders"), "",
+            window.workspace_switch_toggle, control_size=(44, 24),
+        )
+
+        self.workspace_switch_feedback = FeedbackLabel()
+        self.workspace_switch_feedback.setObjectName("settingsDescription")
+        general.addWidget(self.workspace_switch_feedback)
+
+        def select_workspace_switch(enabled):
+            try:
+                window.service.select_keep_chat_on_workspace_change(enabled)
+            except (OSError, ValueError, RuntimeError, VaultError):
+                window.workspace_switch_toggle.setChecked(
+                    workspace_settings.keep_chat_on_workspace_change
+                )
+                self.workspace_switch_feedback.setText(
+                    ui_text("The workspace setting could not be saved.")
+                )
+            else:
+                self.workspace_switch_feedback.setText("")
+
+        window.workspace_switch_toggle.clicked.connect(select_workspace_switch)
+        window.workspace_switch_toggle.setEnabled(workspace_settings is not None)
         window.tool_approval_toggle = NotificationSwitch(self)
         window.tool_approval_toggle.setAccessibleName(ui_text('Tool execution approval'))
         window.tool_approval_toggle.setAccessibleDescription(

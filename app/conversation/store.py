@@ -200,6 +200,7 @@ class Conversation(BaseModel):
     messages: list[ChatMessage] = Field(default_factory=list)
     session_status: Literal["active", "closed"] = "active"
     working_directory: str | None = None
+    workspace_context_start: int | None = Field(default=None, ge=0)
     processing_scope: str | None = Field(default=None, pattern=r"^(local|cloud:[0-9a-f]{64})$")
     turns: list[TurnRecord] = Field(default_factory=list, max_length=10_000)
     # Presentation/selection calls have usage, but no execution authority or task outcome.
@@ -207,6 +208,9 @@ class Conversation(BaseModel):
 
     @model_validator(mode="after")
     def validate_turns(self):
+        if self.workspace_context_start is not None:
+            if self.workspace_context_start > len(self.messages):
+                raise ValueError("Workspace context starts beyond the conversation history.")
         if any(ref.conversation_id not in (None, self.conversation_id) for message in self.messages
                for ref in (*message.attachments, *message.generated_images)):
             raise ValueError("An attachment belongs to another conversation.")
@@ -394,7 +398,8 @@ class ConversationStore:
         """Continue only a pending clarification grounded in a task or interview."""
         with self._lock:
             messages = self._conversation.messages
-            for index in range(len(messages) - 1, 0, -2):
+            start = self._conversation.workspace_context_start or 0
+            for index in range(len(messages) - 1, start, -2):
                 request, reply = messages[index - 1], messages[index]
                 if (request.role != "user" or reply.question_batch is None
                         or not question_forms_allowed(request.content)):
@@ -403,9 +408,13 @@ class ConversationStore:
                     return True
             return False
 
-    def visible_messages(self) -> list[ChatMessage]:
+    def visible_messages(self, *, current_workspace_only: bool = False) -> list[ChatMessage]:
         with self._lock:
-            messages = deepcopy(self._conversation.messages)
+            start = self._conversation.workspace_context_start
+            source = self._conversation.messages
+            if current_workspace_only and start is not None:
+                source = source[start:]
+            messages = deepcopy(source)
         request = None
         for message in messages:
             if message.role == "user":
@@ -691,7 +700,10 @@ class ConversationStore:
                        if turn.outcome is not None and turn.outcome.partial_text is not None}
             history = []
             replayed_assistants = set()
-            for index, message in enumerate(self._conversation.messages):
+            messages = self._conversation.messages
+            start = self._conversation.workspace_context_start or 0
+            for index in range(start, len(messages)):
+                message = messages[index]
                 if index in replayed_assistants:
                     continue
                 if index in stopped:
@@ -811,7 +823,21 @@ class ConversationStore:
                     item.model_dump(mode="json") if item.call.capability != "skill.read_reference" else {
                     "call_id": item.result.call_id, "capability": "skill.read_reference", "notice": "Expired skill body omitted; read the active package instead."}
                     for item in self._turn_calls(turn).values()]}
+    def earlier_workspace_messages(self, *, processing_scope: str) -> list[dict[str, str]]:
+        with self._lock:
+            if self._conversation is None:
+                raise TurnHistoryError("Conversation history is unavailable.")
+            self._require_processing_scope(processing_scope)
 
+            start = self._conversation.workspace_context_start
+            if start is None:
+                return []
+
+            return [
+                {"role": message.role, "content": message.content}
+                for message in self._conversation.messages[:start]
+                if message.content.strip()
+            ]
     def recall_turn_snapshot(self, turn_id: str, expected_revision: str | None = None, *,
                              project=None, check_source=None) -> tuple[str, bytes] | None:
         """Retain immutable, revision-addressed pages for this reader turn.
@@ -826,6 +852,12 @@ class ConversationStore:
             # Enforce the vault lifetime even when returning cached bytes.
             if self._conversation is None:
                 raise TurnHistoryError("Conversation history is unavailable.")
+            start = self._conversation.workspace_context_start
+            if start is not None and not any(
+                turn.turn_id == turn_id and turn.user_index >= start
+                for turn in self._conversation.turns
+            ):
+                return None
             key = (turn_id, expected_revision, project is not None)
             if expected_revision is not None and key in self._recall_snapshots:
                 raw = self._recall_snapshots[key]
@@ -1231,9 +1263,21 @@ class ConversationStore:
             for page, end in enumerate(range(len(messages), 0, -HISTORY_PAGE_SIZE))]
         if self._archive_signature(source) != signature:
             raise TurnHistoryError("Conversation changed while preparing its display.")
-        header = {"version": 1, "generation": generation, "session_id": session_id,
-            "signature": signature, "count": len(messages), "page_size": HISTORY_PAGE_SIZE,
-            "working_directory": value.get("working_directory")}
+        context_start = value.get("workspace_context_start")
+        latest_in_current_workspace = bool(messages) and (
+            context_start is None
+            or (type(context_start) is int and 0 <= context_start < len(messages))
+        )
+        header = {
+            "version": 1,
+            "generation": generation,
+            "session_id": session_id,
+            "signature": signature,
+            "count": len(messages),
+            "page_size": HISTORY_PAGE_SIZE,
+            "working_directory": value.get("working_directory"),
+            "latest_in_current_workspace": latest_in_current_workspace,
+        }
         from app.vault.session import PersonalPath
         if isinstance(folder, PersonalPath):
             from app.vault.types import RecordWrite
@@ -1313,6 +1357,7 @@ class ConversationStore:
                     valid = (isinstance(header, dict) and header.get("version") == 1
                         and header.get("session_id") == session_id and header.get("page_size") == HISTORY_PAGE_SIZE
                         and type(header.get("count")) is int and 0 <= header["count"] <= 100000
+                        and type(header.get("latest_in_current_workspace")) is bool
                         and isinstance(header.get("generation"), str)
                         and re.fullmatch(r"[a-f0-9]{32}", header["generation"])
                         and header.get("signature") == self._archive_signature(source))
@@ -1359,9 +1404,19 @@ class ConversationStore:
                     raise TurnHistoryError("Conversation changed while reading its display.")
             else:
                 messages = []
-            return {"session_id": session_id, "messages": messages, "working_directory": directory,
+            latest_in_current_workspace = (
+                count > (self._conversation.workspace_context_start or 0)
+                if source is None
+                else header["latest_in_current_workspace"]
+            )
+            return {
+                "session_id": session_id,
+                "messages": messages,
+                "working_directory": directory,
+                "latest_in_current_workspace": latest_in_current_workspace,
                 "message_start": start,
-                "next_cursor": f"{generation}/{start}" if start else None}
+                "next_cursor": f"{generation}/{start}" if start else None,
+            }
 
     @staticmethod
     def _session_summary(document):
@@ -1473,6 +1528,20 @@ class ConversationStore:
                 raise TurnHistoryError("Start a new conversation before changing workspaces.")
             proposed.working_directory = target
             self._commit(proposed)
+
+    def switch_working_directory(self, directory):
+        with self._lock:
+            target = str(directory) if directory is not None else None
+            if target == self.working_directory:
+                return
+            if any(turn.outcome is None for turn in self._conversation.turns):
+                raise TurnHistoryError("Finish the current turn before changing workspaces.")
+
+            proposed = self._conversation.model_copy(deep=True)
+            proposed.working_directory = target
+            proposed.workspace_context_start = len(proposed.messages)
+            self._commit(proposed)
+            self._recall_snapshots.clear()
 
     def restore_session(self, session_id):
         with self._lock:

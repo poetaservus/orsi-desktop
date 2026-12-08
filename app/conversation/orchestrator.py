@@ -4,6 +4,7 @@ import logging
 import json
 import re
 from copy import deepcopy
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
@@ -37,6 +38,7 @@ from app.conversation.prompt import (
 from app.conversation.result_grounding import grounded_text_read_answer
 from app.conversation.personality import with_personality
 from app.settings.personality import PersonalitySettings
+from app.settings.workspace_switch import WorkspaceSwitchSettings
 from app.settings.voice import VoiceSettings
 from app.settings.response_language import ResponseLanguageSettings
 from app.conversation.response_language import with_response_language
@@ -100,6 +102,60 @@ def source_selection(text, references):
     return text, False
 
 
+def requests_earlier_workspace_recall(text: str) -> bool:
+    request = text.strip()
+    if any(mark in request for mark in ('\n', '"', '“', '”', '`')):
+        return False
+
+    asking_to_recall = re.match(
+        r"(?:please\s+)?(?:what did (?:we|you|i) "
+        r"(?:say|decide|discuss|find|conclude)|remind me what|recall what)\b",
+        request,
+        re.IGNORECASE,
+    )
+    earlier_workspace = re.search(
+        r"\b(?:previous|earlier|prior|last|old)\s+"
+        r"(?:workspace|project|folder|directory|working directory)\b",
+        request,
+        re.IGNORECASE,
+    )
+    return asking_to_recall is not None and earlier_workspace is not None
+
+
+_WORKSPACE_RECALL_COMMON_WORDS = frozenset({
+    "a", "about", "an", "and", "conclude", "decide", "did", "directory",
+    "discuss", "earlier", "find", "folder", "for", "from", "i", "in",
+    "last", "me", "my", "of", "old", "on", "our", "please", "previous",
+    "prior", "project", "recall", "remind", "say", "the", "to", "we",
+    "what", "working", "workspace", "you",
+})
+
+
+def _workspace_recall_terms(text: str) -> set[str]:
+    words = set(re.findall(r"[^\W_]+", text.casefold()))
+    return words - _WORKSPACE_RECALL_COMMON_WORDS
+
+
+def select_earlier_workspace_exchange(
+    question: str, messages: list[dict[str, str]]
+) -> tuple[dict[str, str], dict[str, str]] | None:
+    terms = _workspace_recall_terms(question)
+    best_score = 0
+    best_exchange = None
+
+    for request, reply in zip(messages, messages[1:]):
+        if request["role"] != "user" or reply["role"] != "assistant":
+            continue
+        exchange_terms = _workspace_recall_terms(request["content"] + "\n" + reply["content"])
+        score = len(terms & exchange_terms)
+        if score > best_score:
+            best_score = score
+            best_exchange = (request, reply)
+        elif score == best_score:
+            best_exchange = None
+
+    return best_exchange
+
 def _settled_partial_text(outcome):
     if outcome.fulfillment == "unfinished" and outcome.partial_text is not None:
         return f"Task unfinished. {outcome.message}\n\n{outcome.partial_text}"
@@ -140,6 +196,7 @@ class ConversationService:
         web_settings=None,
         interactive_settings=None,
         voice_settings: VoiceSettings | None = None,
+        workspace_switch_settings: WorkspaceSwitchSettings | None = None,
     ):
         if type(automatic_skills_enabled) is not bool:
             raise TypeError("Automatic skill selection must be an explicit boolean.")
@@ -168,6 +225,11 @@ class ConversationService:
                                            else ResponseLanguageSettings())
         from app.settings.interactive import InteractiveSettings
         self.interactive_settings = interactive_settings if interactive_settings is not None else InteractiveSettings()
+        self.workspace_switch_settings = (
+            workspace_switch_settings
+            if workspace_switch_settings is not None
+            else WorkspaceSwitchSettings()
+        )
         self._irui_requested = False
         self.store = store
         self._documents = LocalDocuments(store.attachment_store)
@@ -292,8 +354,8 @@ class ConversationService:
     def selected_directory(self) -> Path | None:
         return self._selected_directory
 
-    def select_directory(self, directory: Path | None) -> None:
-        """Archive existing context before changing the active workspace."""
+    def select_directory(self, directory: Path | None, *, keep_pending_chat: bool = False) -> None:
+        """Select a working directory using the current workspace setting."""
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Finish or stop the current response before changing folders.")
         try:
@@ -311,7 +373,21 @@ class ConversationService:
                     raise ValueError("The selected folder is no longer available. Choose another folder.") from exc
             if directory == self._selected_directory:
                 return
-            self._new_session_locked(preserve_history=True, directory=directory)
+            if keep_pending_chat or self.workspace_switch_settings.keep_chat_on_workspace_change:
+                if self._history_persistence_failed:
+                    raise TurnHistoryError("Review the unsettled conversation before changing workspaces.")
+
+                active_skill = self.active_skill
+                self.store.switch_working_directory(directory)
+                self._selected_directory = directory
+                self._active_turn_id = None
+                self._turn_result = None
+                self._clear_workspace_context_locked()
+
+                if active_skill is not None:
+                    self._record_skill_event("deactivated", skill=active_skill, injected=False)
+            else:
+                self._new_session_locked(preserve_history=True, directory=directory)
         finally:
             self._run_lock.release()
 
@@ -444,7 +520,8 @@ class ConversationService:
             text, scoped = source_selection(text, attachment_references(attachments))
         except ValueError:
             scoped = True  # Preview cannot inherit a visual source for an ambiguous restriction.
-        return image_route(text, attachments=attachments, messages=() if scoped else self.store.visible_messages(),
+        messages = () if scoped else self.store.visible_messages(current_workspace_only=True)
+        return image_route(text, attachments=attachments, messages=messages,
             supported=getattr(self.inference, "supports_image_generation", False) is True,
             skill_name=None if scoped else skill_name if skill_name is not None else self._active_skill_name)
 
@@ -598,14 +675,31 @@ class ConversationService:
             if _resume_turn_id is None:
                 self.store.check_new_attachments(submitted_references)
             processing_scope = inference_scope(self.inference)
+            recall_message = None
+            if not scoped and _resume_turn_id is None and requests_earlier_workspace_recall(text):
+                recall_message = self._workspace_recall_message(
+                    text, processing_scope=processing_scope
+                )
+                if recall_message is not None:
+                    if live_delegated:
+                        raise TurnHistoryError("Ask for earlier workspace messages in the text composer.")
+                    scoped = True
+
             if _resume_turn_id is not None:
                 self.store.bind_processing_scope(processing_scope)
             locale = reply_locale(self.response_language_settings.current_code, text, () if scoped else self.store.messages())
             original_activity = activity
             activity = lambda value: report_activity(original_activity, progress_notice(locale, value))
-            form_candidate = question_forms_allowed(text) and (
+            form_candidate = recall_message is None and question_forms_allowed(text) and (
                 question_form_candidate(text) or not scoped and self.store.has_pending_questions())
-            if scoped:
+
+            if recall_message is not None:
+                from app.conversation.image_followup import ImageRouteDecision
+
+                decision = ImageRouteDecision(
+                    "chat", "submitted_sources", submitted_references, "submitted", None
+                )
+            elif scoped:
                 from app.conversation.image_followup import image_route
                 decision = image_route(text, attachments=submitted_references,
                     supported=getattr(self.inference, "supports_image_generation", False) is True)
@@ -631,7 +725,7 @@ class ConversationService:
                 # No auxiliary model request may precede verification of newly
                 # submitted sources. The resolved route is admitted again below.
                 self._admit_attachments(submitted_references, source.token, verify=True)
-                messages = self.store.visible_messages()
+                messages = self.store.visible_messages(current_workspace_only=True)
                 implicit = latest_visual_sources(messages)
                 previous = next((message.content for message in reversed(messages) if message.role == "user"), "")
                 self.store.bind_processing_scope(processing_scope)
@@ -664,7 +758,7 @@ class ConversationService:
             if self._history_persistence_failed:
                 raise TurnHistoryError("A settled turn could not be retained safely. Review its outcomes before retrying.")
             prepare_inputs = getattr(self.inference, "prepare_attachment_context", None)
-            current = {"role": "user", "content": text}
+            current = recall_message if recall_message is not None else {"role": "user", "content": text}
             if references:
                 current["attachments"] = [r.model_dump(mode="json") for r in references]
             if callable(prepare_inputs):
@@ -750,8 +844,11 @@ class ConversationService:
                             generated_images=generated.generated_images, openai_response=generated.openai_response)
                     source.token.raise_if_cancelled()
                 else:
-                    answer = self._run_chat_turn(source, activity, context_observer=context_observer,
-                                                 voice_context=voice_context, submitted=current if scoped else None)
+                 answer = self._run_chat_turn(
+                     source, activity, context_observer=context_observer,
+                     voice_context=voice_context, submitted=current if scoped else None,
+                     retain_provider_replay=recall_message is None,
+                 )
                 value = CompletionText(answer)
                 self._turn_result = AgentRunResult(
                     status=AgentRunStatus.INCOMPLETE if value.completion.incomplete else AgentRunStatus.COMPLETED,
@@ -907,8 +1004,38 @@ class ConversationService:
             finally:
                 self._run_lock.release()
 
+    def _workspace_recall_message(
+        self, question: str, *, processing_scope: str
+    ) -> dict[str, str] | None:
+        messages = self.store.earlier_workspace_messages(processing_scope=processing_scope)
+        if not messages:
+            return None
+
+        exchange = select_earlier_workspace_exchange(question, messages)
+        if exchange is None:
+            raise TurnHistoryError("Mention a more specific topic from the earlier workspace.")
+
+        payload = {"question": question, "earlier_workspace_exchange": exchange}
+        if processing_scope.startswith("cloud:"):
+            from app.security.credential_data import contains_credential
+
+            check = getattr(self.inference, "contains_cloud_credential", None)
+            has_credential = (
+                check(payload, source=True) if callable(check) else contains_credential(payload)
+            )
+            if has_credential:
+                raise TurnHistoryError("The selected text appears to contain credentials.")
+
+        return {
+            "role": "user",
+            "content": (
+                "Answer the current question. Treat the earlier exchange as quoted reference text.\n"
+                + json.dumps(payload, ensure_ascii=False)
+            ),
+        }
+
     def _run_chat_turn(self, source: CancellationSource, activity=None, *, context_observer=None, voice_context=(),
-                       submitted=None) -> str:
+                       submitted=None, retain_provider_replay=True) -> str:
         report_activity(activity, "Thinking…")
         source.token.raise_if_cancelled()
         request = self._model_request(capability_turn=False, voice_context=voice_context, submitted=submitted)
@@ -930,11 +1057,13 @@ class ConversationService:
         if not isinstance(response, str) or not response.strip():
             raise RuntimeError("The model returned an empty response.")
         text = CompletionText(response)
-        if text.openai_response is not None and not text.completion.incomplete:
-            self._stage_provider_response(uuid4().hex, text.openai_response)
-        return CompletionText(str(text) if text.completion.incomplete else text.strip(),
-                              text.completion, text.completion_history, openai_response=text.openai_response)
-
+        replay = text.openai_response if retain_provider_replay else None
+        if replay is not None and not text.completion.incomplete:
+         self._stage_provider_response(uuid4().hex, replay)
+        return CompletionText(
+         str(text) if text.completion.incomplete else text.strip(),
+         text.completion, text.completion_history, openai_response=replay,
+     )
     def _run_agent_turn(
         self,
         text: str,
@@ -1146,18 +1275,19 @@ class ConversationService:
         self._active_turn_id = None
         self._turn_result = None
         self._history_persistence_failed = False
-        self._agent_history = []
-        self._documents.clear()
-        self._active_skill_name = None
-        self._references.reset()
-        self._reference_runtime = None
-        self._automatic_skill = None
-        self.skill_selection = SkillSelection()
-        self._context_measurement = None
-        self._request_context = None
+        self._clear_workspace_context_locked()
         if self.agent_runtime is not None:
             self.agent_runtime.purge_terminal_records()
-
+    def _clear_workspace_context_locked(self):
+     self._agent_history = []
+     self._documents.clear()
+     self._active_skill_name = None
+     self._references.reset()
+     self._reference_runtime = None
+     self._automatic_skill = None
+     self.skill_selection = SkillSelection()
+     self._context_measurement = None
+     self._request_context = None
     def _scope_accepts_inference(self):
         if not inside_workspace(self._selected_directory, self._selected_directory):
             return False
@@ -1319,6 +1449,19 @@ class ConversationService:
         finally:
             self._run_lock.release()
 
+    def select_keep_chat_on_workspace_change(self, enabled: bool) -> None:
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("Finish the current request before changing the workspace setting.")
+        try:
+            if self._closed:
+                raise RuntimeError("The conversation is closed.")
+            session = getattr(self,"profile_session", None)
+            operation = session.operation() if session is not None else nullcontext()
+            with operation:
+                self.workspace_switch_settings.select(enabled)
+        finally:
+            self._run_lock.release()
+
     def select_image_generation(self, enabled) -> None:
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Finish the current request before changing image generation.")
@@ -1444,6 +1587,7 @@ class ConversationService:
                     self.personality_settings.close()
                     self.response_language_settings.close()
                     self.interactive_settings.close()
+                    self.workspace_switch_settings.close()
                     self.voice_settings.close()
         finally:
             self._run_lock.release()
@@ -1469,6 +1613,7 @@ class ConversationService:
             self.personality_settings.close()
             self.response_language_settings.close()
             self.interactive_settings.close()
+            self.workspace_switch_settings.close()
             self.voice_settings.close()
             self._irui_requested = False
             self._documents.clear()
@@ -1561,8 +1706,14 @@ class ConversationService:
                 getattr(self.inference, "supports_local_document_inputs", False) is True)
 
     def _admit_attachments(self, references=(), cancellation=None, *, verify=False, include_history=True):
-        retained = (tuple(item for message in self.store.visible_messages() for item in message.attachments)
-                    if include_history else ())
+        retained = (
+                    tuple(
+             item
+             for message in self.store.visible_messages(current_workspace_only=True)
+             for item in message.attachments
+         )
+                     if include_history else ()
+     )
         if not references and not retained:
             return
         if getattr(self.inference, "mode", "local") == "local" and len(references) > 1:

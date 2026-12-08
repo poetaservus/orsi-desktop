@@ -12,7 +12,7 @@ from app.conversation.store import ConversationStore
 from app.inference.protocol import ModelCapabilityCall
 from tests.test_filesystem_read_text import context
 from tests.test_long_conversation_context import settle, finish
-
+from app.capabilities.contracts import CapabilityErrorCode
 
 def retain_page(store, turn, result, arguments, index):
     store.record_settled(turn, SettledCall(provider_message_id=f"recall-{index}",
@@ -271,3 +271,33 @@ def test_first_cloud_turn_resumes_evidence_reads_after_assessment(tmp_path, monk
     finally:
         service.shutdown()
         engine.close()
+
+def test_history_tool_reads_only_current_workspace_turns(tmp_path):
+    store = ConversationStore(tmp_path / "chat.json")
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    store.set_working_directory(first)
+
+    old_turn = finish(store, "Summarize the first workspace.")
+    tool = ConversationReadTurnCapability(store)
+    ctx = replace(context(tmp_path), session_id=store.session_id)
+
+    before_switch = tool.invoke({"turn_id": old_turn}, ctx)
+    assert before_switch.success, before_switch.error
+    old_revision = before_switch.output["revision"]
+
+    store.switch_working_directory(second)
+
+    blocked = tool.invoke({"turn_id": old_turn}, ctx)
+    stale = tool.invoke({"turn_id": old_turn, "expected_revision": old_revision}, ctx)
+    for result in (blocked, stale):
+        assert not result.success
+        assert result.error.code == CapabilityErrorCode.NOT_FOUND
+
+    current_request = "Summarize the second workspace."
+    current_turn = finish(store, current_request)
+    current = tool.invoke({"turn_id": current_turn}, ctx)
+    assert current.success, current.error
+    assert json.loads(current.output["text"])["request"]["content"] == current_request
