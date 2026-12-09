@@ -215,6 +215,7 @@ def test_bare_final_cannot_complete_when_expected_files_lack_evidence(recovery_a
     assert outcome.status == AgentRunStatus.INCOMPLETE and outcome.assistant_text is None
     assert len(model.requests) == 2 and len(outcome.settled_calls) == 1
     assert outcome.completion.unverified_claims == ("required_output_files",)
+    assert outcome.partial_text.startswith("Done.\n\n")
     assert "report.txt" in outcome.partial_text and not report.exists()
     from app.inference.request_report import request_evidence
     stored, _ = runtime.retained_turn(args["session_id"], args["turn_id"])

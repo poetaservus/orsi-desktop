@@ -106,7 +106,8 @@ def test_t3_accepts_only_claims_supported_by_realistic_inspection_receipts(inspe
         assert result.assistant_text == final
     else:
         assert result.status == AgentRunStatus.COMPLETED
-        assert "test outcomes" in result.assistant_text
+        assert result.assistant_text == final
+        assert result.completion.unverified_statements == ("Tests passed.",)
         report = json.loads(request_report(result.completion, result.completion_history))
         assert report["turn"]["unverified_claims"] == ["completed_tests"]
         assert str(project) not in json.dumps(report) and "grid.css" not in json.dumps(report)

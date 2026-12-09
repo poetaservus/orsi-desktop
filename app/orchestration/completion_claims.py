@@ -1,4 +1,4 @@
-"""Reject specific operation claims without receipts; never judge task semantics."""
+"""Identify statements about operations that lack supporting tool receipts."""
 import re
 import shlex
 from pathlib import PureWindowsPath
@@ -26,6 +26,11 @@ _GIT_CLONE_PASS = re.compile(r"(?:the\s+)?git clone(?:\s+(?:check|command|verifi
 _RECORDED_COMMAND = re.compile(r"earlier in this run, the (test|build|verification) command (passed|completed)\.?")
 _COMMAND_KINDS = {"test": "test", "build": "build", "verification": "checks"}
 _VERIFICATION_KINDS = frozenset(_COMMAND_KINDS.values())
+_CLAIM_KINDS = ("test", "build", "checks", "inspection", "visual", "clone")
+_CLAUSE_BREAK = re.compile(
+    r"[\n;]|(?<=[.!?])\s+|(?:,\s*|\s+)(?:but|whereas)\s+|,\s+while\s+"
+    r"|(?:,\s*|\s+)and\s+(?=(?:(?:all|the|current|focused|unit|integration|browser|visual|ui|desktop|\d+)\s+)*"
+    r"(?:tests?|checks?|build|verification|inspection)\b)", re.I)
 _VISUAL = re.compile(r"\b(?:browser|visual|ui|desktop)\s+(?:checks?|verification|inspection)\b|\b(?:inspection|screenshot)\b")
 _PASS_ASSERTION = re.compile(
     r"\b(?:pass(?:ed)?|success(?:ful(?:ly)?)?|succeeded|all\s+green)\b|"
@@ -215,40 +220,40 @@ def _successful_commands(settled):
         and (item.result.output or {}).get("command_succeeded") is True]
 
 
-def unsupported_claims(text, settled, *, request_text=""):
+def unsupported_claim_details(text, settled, *, request_text=""):
+    """Return original statements grouped by their missing evidence category."""
     # A question about earlier operations does not assert that new work ran in
     # this turn. Never send the model to repeat historical changes or tests.
     if re.search(r"^\s*what\s+(?:did|have)\s+(?:you|we)\s+(?:change|fix|update|run|test)\b",
                  request_text, flags=re.I):
-        return ()
+        return {}
     # Quoted examples and code are not operation claims. Keep this deliberately
     # narrow; this is neither a language-wide truth detector nor a scope router.
     prose = re.sub(r"```.*?```|~~~.*?~~~", "", text or "", flags=re.S)
-    clauses = [re.sub(r"^[\s*#\-\d.)]+", "", line).casefold().replace("’", "'")
-               for line in re.split(r"[\n;]|(?<=[.!?])\s+|(?:,\s*|\s+)(?:but|whereas)\s+|,\s+while\s+", prose, flags=re.I)
-               if not line.lstrip().startswith(('>', '"', '“'))]
-    # Remove only an explicitly negated check assertion. A bare "no" must not
-    # hide "tests passed with no failures" or another positive claim beside it.
-    clauses = [_NEGATED_CHECK.sub("", line) for line in clauses]
-    clauses = [line for line in clauses if not _NEGATIVE.search(line)]
-    changes = any(_CHANGE.search(line) for line in clauses)
-    missing = []
+    missing = {}
+    checks = {}
     successful_commands = _successful_commands(settled)
-    if changes and not (any(item.result.success and item.call.capability in _FILE_MUTATIONS for item in settled)
-                        or successful_commands):
-        missing.append("saved changes")
-    kinds = {}
-    for line in clauses:
+    has_changes = bool(successful_commands) or any(
+        item.result.success and item.call.capability in _FILE_MUTATIONS for item in settled)
+    for raw in _CLAUSE_BREAK.split(prose):
+        if raw.lstrip().startswith(('>', '"', '“')):
+            continue
+        statement = re.sub(r"^\s*(?:[#*+\-]+\s+|\d+[.)]\s+)", "", raw).strip()
+        # A bare "no" must not hide a positive claim such as "tests passed with no failures".
+        line = _NEGATED_CHECK.sub("", statement.casefold().replace("’", "'")).strip()
+        if _NEGATIVE.search(line):
+            continue
+        if not has_changes and _CHANGE.search(line):
+            missing.setdefault("saved changes", []).append(statement)
         if _GIT_CLONE_PASS.fullmatch(line.replace("`", "").replace("*", "").strip()):
-            kinds["clone", True] = True
+            checks.setdefault(("clone", True, True), []).append(statement)
             continue
         check = _CHECK.search(line)
         if check is None:
             continue
         recorded = _RECORDED_COMMAND.fullmatch(line.strip())
         if recorded:
-            key = _COMMAND_KINDS[recorded[1]], True
-            kinds[key] = recorded[2] == "passed" or kinds.get(key, False)
+            checks.setdefault((_COMMAND_KINDS[recorded[1]], True, recorded[2] == "passed"), []).append(statement)
             continue
         assertion = check.group(0)
         require_pass = _PASS_ASSERTION.search(line) is not None
@@ -260,22 +265,20 @@ def unsupported_claims(text, settled, *, request_text=""):
             kind = "visual" if require_pass else "inspection"
         else:
             kind = "checks"
-        key = kind, False
-        kinds[key] = require_pass or kinds.get(key, False)
-    # Evaluate distinct claims independently; a passing test cannot invent a
-    # browser inspection, and an inspection completion is not a pass verdict.
-    for kind in ("test", "build", "checks", "inspection", "visual", "clone"):
-        for recorded_only in (False, True):
-            key = kind, recorded_only
-            if key not in kinds or _verified_check(settled, successful_commands, kind,
-                    require_pass=kinds[key], recorded_only=recorded_only):
-                continue
-            label = {"test": "completed tests", "inspection": "completed inspection"}.get(kind)
-            if label is None:
-                label = "completed checks" if kind == "checks" and not kinds[key] else "passed checks"
-            if label not in missing:
-                missing.append(label)
-    return tuple(missing)
+        checks.setdefault((kind, False, require_pass), []).append(statement)
+    # A receipt can establish that a test ran even when its exit code disproves a pass.
+    for kind, recorded_only, require_pass in sorted(checks, key=lambda key: (_CLAIM_KINDS.index(key[0]), key[1])):
+        if _verified_check(settled, successful_commands, kind, require_pass=require_pass, recorded_only=recorded_only):
+            continue
+        label = {"test": "completed tests", "inspection": "completed inspection"}.get(kind)
+        if label is None:
+            label = "completed checks" if kind == "checks" and not require_pass else "passed checks"
+        missing.setdefault(label, []).extend(checks[kind, recorded_only, require_pass])
+    return missing
+
+
+def unsupported_claims(text, settled, *, request_text=""):
+    return tuple(unsupported_claim_details(text, settled, request_text=request_text))
 
 
 def recorded_results_summary(settled):

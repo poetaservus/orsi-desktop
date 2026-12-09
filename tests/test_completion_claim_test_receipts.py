@@ -8,7 +8,7 @@ from app.conversation.store import ConversationStore
 from app.inference.completion import CompletionText
 from app.inference.request_report import request_report
 from app.inference.protocol import ModelResponse
-from app.orchestration.completion_claims import unsupported_claims
+from app.orchestration.completion_claims import unsupported_claim_details, unsupported_claims
 from tests.test_completion_claims import receipt, shell, SESSION
 from tests.test_completion_state import qt_app
 from tests.test_t3_orchestration import call, harness, run_arguments
@@ -94,7 +94,7 @@ def test_runtime_accepts_a_truthful_answer_about_checks(harness, corrected):
     assert saved["state"] == "completed"
 
 
-def test_runtime_rejects_an_unsupported_claim_with_no_tool_errors(harness):
+def test_runtime_flags_an_unsupported_claim_with_no_tool_errors(harness):
     make, app, project, _, policy = harness
     answer = "Tests passed with no failures."
     _, runtime, model = make([ModelResponse.text(answer)])
@@ -102,7 +102,8 @@ def test_runtime_rejects_an_unsupported_claim_with_no_tool_errors(harness):
         **run_arguments(app, project, policy))
     assert result.status == AgentRunStatus.COMPLETED
     assert result.completion.unverified_claims == ("completed_tests",)
-    assert answer not in result.assistant_text
+    assert result.assistant_text == answer
+    assert result.completion.unverified_statements == (answer,)
     assert len(model.requests) == 1 and result.capability_calls == 0
 
 
@@ -117,21 +118,23 @@ def test_runtime_reports_unverified_completion_when_checks_have_no_receipt(harne
         **run_arguments(app, project, policy))
 
     assert result.status == AgentRunStatus.COMPLETED and result.fulfillment == "unknown"
-    assert "No tool results were recorded for this turn." in result.assistant_text
-    assert "check completion" in result.assistant_text
+    assert result.assistant_text == answer
+    assert result.completion.unverified_statements == (answer,)
     assert len(model.requests) == 1 and result.capability_calls == 0
-    assert json.loads(request_report(result.completion))["turn"]["unverified_claims"] == ["completed_checks"]
+    report = request_report(result.completion)
+    assert json.loads(report)["turn"]["unverified_claims"] == ["completed_checks"]
+    assert answer not in report
     saved = json.loads(next((state / "runs_v2").glob("*.json")).read_text())
     assert saved["result"]["completion"]["unverified_claims"] == ["completed_checks"]
 
 
-def test_unsupported_pass_claim_delivers_recorded_results_to_chat_and_saved_history(harness, qt_app):
+def test_unsupported_pass_claim_preserves_reply_in_chat_and_saved_history(harness, qt_app):
     from app.ui.chat import ChatView
     from app.ui.worker import ConversationWorker
 
     make, _, project, _, _ = harness
     source = project / "answer.txt"
-    proposal = "Checks passed. Rejected model text."
+    proposal = "I saved the edit. Checks passed. You can reopen the file."
     service, _, model = make([call("filesystem.write_text", {"path": str(source), "text": "finished edit"}),
         ModelResponse.text(proposal)])
     worker = ConversationWorker(service, "Write finished edit to the disposable file and report the checks.")
@@ -142,10 +145,9 @@ def test_unsupported_pass_claim_delivers_recorded_results_to_chat_and_saved_hist
 
     assert not failed
     answer, = delivered
-    assert "Successful file operations: 1" in answer
-    assert "Rejected model text" not in answer and str(source) in answer
-    assert "**Verification limits**" in answer
+    assert str(answer) == proposal
     assert answer.completion.unverified_claims == ("passed_checks",)
+    assert answer.completion.unverified_statements == ("Checks passed.",)
     assert source.read_text() == "finished edit"
     assert len(model.requests) == 2
 
@@ -155,11 +157,30 @@ def test_unsupported_pass_claim_delivers_recorded_results_to_chat_and_saved_hist
     assert len(turn.settled_calls) == 1
     message = reopened.visible_messages()[-1]
     assert not message.stopped and message.content == answer
+    assert message.completion.unverified_statements == answer.completion.unverified_statements
+    assert reopened.messages()[-1]["content"] == proposal
+    assert reopened.agent_messages()[-1]["content"].endswith(
+        "Tool receipts did not verify all claims about passed checks in this reply.")
     chat = ChatView()
     try:
         chat.add_message("Agent", CompletionText(message.content, message.completion), message.stopped)
         view = chat._messages[-1]
-        assert "Verification incomplete" in view.completion_label.text()
-        assert "Successful file operations" in view.label.text()
+        assert "Checks passed." in view.completion_label.text()
+        assert "I saved the edit." not in view.completion_label.text()
+        assert "You can reopen the file." not in view.completion_label.text()
+        assert "I saved the edit." in view.label.text()
     finally:
         chat.close()
+
+
+@pytest.mark.parametrize("answer", ["12 tests completed. All 12 tests passed.",
+                                    "12 tests completed and all 12 tests passed."])
+def test_flag_only_the_unsupported_pass_when_the_same_receipt_confirms_completion(answer):
+    failed_test = receipt("shell.run", {"command": "cargo test"},
+        {"command_completed": True, "command_succeeded": False, "exit_code": 1,
+         "stop_reason": None, "owned_processes_released": True})
+    supported_build = receipt("project.verify", {"kind": "build"}, {"passed": True})
+    actual = unsupported_claim_details(answer + " Build completed.", [failed_test, supported_build])
+    assert list(actual) == ["completed tests"]
+    statement, = actual["completed tests"]
+    assert statement.casefold() == "all 12 tests passed."

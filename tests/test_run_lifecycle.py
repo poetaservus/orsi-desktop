@@ -146,11 +146,10 @@ def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count, ve
         assert all(stream.closed.is_set() for stream in streams)
         answer, = replies
         assert not errors and all(proposal not in item for item in previews)
+        assert answer == proposal
         if verified:
-            assert answer == proposal
             assert late_cancellations == [True]
-        else:
-            assert "**Verification limits**" in answer
+        assert answer.completion.unverified_statements == (() if verified else ("Tests completed.", "All checks passed."))
         reopened = ConversationStore(service.store.path)
         turn, = reopened.turns()
         expected_status = AgentRunStatus.COMPLETED
@@ -291,7 +290,7 @@ def test_desktop_multi_tool_completion_and_reopened_history(tmp_path, iteration)
     application.mkdir()
     project.mkdir()
     path = project / "probe.txt"
-    final = f"The file contains verified-{iteration}."
+    final = f"The file contains verified-{iteration}. All checks passed."
     followup = "The next desktop message completed."
     model = Replay([
         call("filesystem.write_text", {"path": str(path), "text": "before"}, "write"),
@@ -343,6 +342,9 @@ def test_desktop_multi_tool_completion_and_reopened_history(tmp_path, iteration)
         assert len(model.requests) == 6
         rendered = [str(message._content) for message in window.chat._messages]
         assert rendered.count(final) == rendered.count(followup) == 1
+        message = next(item for item in window.chat._messages if item._content == final)
+        assert "All checks passed." in message.completion_label.text()
+        assert f"The file contains verified-{iteration}." not in message.completion_label.text()
         reopened = ConversationStore(service.store.path)
         assert [msg.content for msg in reopened.visible_messages() if msg.role == "assistant"] == [final, followup]
     finally:

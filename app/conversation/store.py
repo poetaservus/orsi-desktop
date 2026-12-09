@@ -141,8 +141,14 @@ class ChatMessage(BaseModel):
             raise ValueError("Conversation messages cannot be empty.")
         return self
 
-    def input_message(self) -> dict:
-        value = {"role": self.role, "content": self.content}
+    def context_content(self) -> str:
+        if self.role == "assistant" and self.completion is not None and self.completion.unverified_statements:
+            categories = ", ".join(claim.replace("_", " ") for claim in self.completion.unverified_claims)
+            return self.content + f"\n\nTool receipts did not verify all claims about {categories} in this reply."
+        return self.content
+
+    def input_message(self, *, qualify_claims=False) -> dict:
+        value = {"role": self.role, "content": self.context_content() if qualify_claims else self.content}
         if self.attachments:
             value["attachments"] = [item.model_dump(mode="json") for item in self.attachments]
         return value
@@ -719,7 +725,7 @@ class ConversationStore:
                     continue
                 if index in stopped:
                     history.append({"role": "assistant", "content": self._stopped_text(stopped[index].outcome)})
-                history.append(message.input_message())
+                history.append(message.input_message(qualify_claims=True))
                 turn = turns.get(index)
                 if turn is not None:
                     if preserve_unfinished and turn.outcome is not None and turn.outcome.status != AgentRunStatus.COMPLETED:
@@ -818,7 +824,8 @@ class ConversationStore:
             if turn is None:
                 return None
             return {"turn_id": turn.turn_id, "request": self._conversation.messages[turn.user_index].input_message(),
-                "assistant": self._conversation.messages[turn.assistant_index].input_message() if turn.assistant_index is not None else None,
+                "assistant": self._conversation.messages[turn.assistant_index].input_message(qualify_claims=True)
+                    if turn.assistant_index is not None else None,
                 "status": turn.outcome.status.value if turn.outcome else "active",
                 "remaining": list(turn.outcome.completion_review.remaining) if turn.outcome and turn.outcome.completion_review
                     and turn.outcome.completion_review_current is not False else [],
@@ -845,7 +852,7 @@ class ConversationStore:
                 return []
 
             return [
-                {"role": message.role, "content": message.content}
+                {"role": message.role, "content": message.context_content()}
                 for message in self._conversation.messages[:start]
                 if message.content.strip()
             ]

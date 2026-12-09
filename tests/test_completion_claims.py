@@ -13,7 +13,6 @@ from app.inference.protocol import ModelCapabilityCall, ModelResponse
 from app.inference.openai_replay import OpenAIReplay
 from app.orchestration.completion_claims import completion_handover, unsupported_claims, _test_command
 from app.security.host_access import HostAccessPolicy
-from app.security.tool_result_paths import ToolResultPaths
 from app.settings.agent import AgentFeatureConfig
 from tests.test_t3_orchestration import Replay, call
 
@@ -213,8 +212,8 @@ def test_unsupported_completion_retains_a_truthful_partial_tool_report(tmp_path,
             session_id="completion-partial", turn_id="turn-1", portable_root=app,
             allowed_read_roots=(tmp_path,), host_access_policy=policy)
         assert result.status == AgentRunStatus.COMPLETED
-        assert "**Verification limits**" in result.assistant_text
-        assert "All checks passed" not in result.assistant_text
+        assert result.assistant_text == "All checks passed."
+        assert result.completion.unverified_statements == ("All checks passed.",)
         assert len(result.settled_calls) == 3 and len(model.requests) == 4
         assert result.completion.unverified_claims == ("passed_checks",)
     finally:
@@ -275,17 +274,13 @@ def test_rate_limited_task_hands_over_its_launcher_in_the_original_turn(tmp_path
             session_id="rate-limited-handover", turn_id="turn-1", portable_root=app,
             allowed_read_roots=(project,), host_access_policy=policy, response_observer=lambda _, replay: staged.append(replay))
         assert result.status == AgentRunStatus.COMPLETED, result.message
-        handover = result.assistant_text
-        assert str(launcher) in handover and "double-click" in handover
-        assert "GitHub API" in handover and "rate limit" in handover.replace("rate-limited", "rate limit")
-        assert "**Verification limits**" in handover
-        for rejected in ("All checks passed", "private.txt"):
-            assert rejected not in handover
+        assert result.assistant_text == "All checks passed. Double-click Start App.cmd."
+        assert result.completion.unverified_statements == ("All checks passed.",)
+        assert launcher.is_file()
+        assert "private.txt" not in result.assistant_text
         assert len(model.requests) == 4 and len(result.settled_calls) == 3
         assert not staged
         assert result.completion.unverified_claims == ("passed_checks",)
-        projected = ToolResultPaths().messages([{"role": "assistant", "content": handover}])
-        assert str(project) not in projected[0]["content"]
     finally:
         runtime.shutdown()
 
@@ -402,8 +397,8 @@ def test_runtime_preserves_a_recorded_test_pass_after_writing_the_delivery_repor
             session_id="completion-probe", turn_id="turn-1", portable_root=app,
             allowed_read_roots=(project,), host_access_policy=policy)
         assert result.status == AgentRunStatus.COMPLETED
-        assert "Earlier in this run, the test command passed." in result.assistant_text
-        assert str(report) in result.assistant_text
+        assert result.assistant_text == "Created the delivery report. Tests passed."
+        assert result.completion.unverified_statements == ("Tests passed.",)
         assert result.completion.unverified_claims == ("completed_tests",)
         assert len(result.settled_calls) == 2 and len(model.requests) == 3
         assert result.settled_calls[0].result.output["exit_code"] == 0
@@ -454,15 +449,12 @@ def test_real_test_demo_and_failed_probe_finish_using_actual_receipts(tmp_path, 
         assert result.settled_calls[1].result.output["command_succeeded"] is True
         assert result.settled_calls[2].result.output["command_succeeded"] is False
         assert all(item.result.output["owned_processes_released"] for item in result.settled_calls)
-        expected_answer = answer if passed or qualified else None
+        supported = passed or qualified
         assert result.status == AgentRunStatus.COMPLETED
-        if expected_answer:
-            assert result.assistant_text == expected_answer
-        assert result.completion.unverified_claims == (() if expected_answer else (
+        assert result.assistant_text == answer
+        assert result.completion.unverified_claims == (() if supported else (
             "completed_tests" if claim == "Tests passed." else "passed_checks",))
-        if expected_answer is None:
-            assert "Recorded verification command exits: 0 zero, 1 nonzero." in result.assistant_text
-            assert "simulated demo" not in result.assistant_text and str(project) not in result.assistant_text
+        assert result.completion.unverified_statements == (() if supported else (claim,))
         assert result.model_requests == 4
         records = list((app / "state/runs_v2").glob("*.json"))
         assert len(records) == 1
