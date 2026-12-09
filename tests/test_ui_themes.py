@@ -413,7 +413,7 @@ def test_encrypted_theme_assets_survive_backup_without_plaintext_files(qt, tmp_p
         if path.is_file() and path.name != ".lease":
             assert b"THEME-PRIVATE-MARKER-5967" not in path.read_bytes()
     backup = vault.backup(tmp_path / "backup")
-    copy = Vault.restore(backup, tmp_path / "restored", password=password)
+    copy = Vault.restore(backup, tmp_path / "restored", password=password, new_password=b"synthetic restored password")
     copy_session = ProfileSession(copy)
     copy_repo = ThemeRepository(JsonStore(copy_session.storage_path("state/ui_preferences_v1.json")))
     assert copy_repo.packages["custom"] == value and copy_repo.selected() == "custom"

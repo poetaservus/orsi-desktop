@@ -120,14 +120,22 @@ class ProfileManager:
         base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
         return base / "O.R.S.I/profiles" / uuid4().hex
 
-    def _remember(self, locator, *, recoverable=False):
+    def _remember(self, locator, *, recoverable=False, replace_unreadable=False):
         self.copies.remember(locator.root, locator.profile_id, locator.encrypted, portable=locator.mode == "portable")
         relative = locator.mode == "portable" and locator.root.is_relative_to(self.application_root)
         location = locator.root.relative_to(self.application_root) if relative else locator.root
         value = {"version": 1, "location": str(location), "relative": relative,
                  "mode": locator.mode, "encrypted": locator.encrypted, "profile_id": locator.profile_id}
         if recoverable:
-            self.bootstrap.save_recoverable(value, expected=value, previous=self.bootstrap.load(), decode=json.loads)
+            try:
+                previous = self.bootstrap.load()
+            except (OSError, ValueError):
+                if not replace_unreadable:
+                    raise
+                # Restore can replace a damaged locator. With no known previous
+                # value, only the expected new locator can resolve a write error.
+                previous = object()
+            self.bootstrap.save_recoverable(value, expected=value, previous=previous, decode=json.loads)
         else:
             self.bootstrap.save(value)
         self.locator, self.bootstrap_error = locator, False
@@ -403,23 +411,29 @@ class ProfileManager:
             self.lock()
         return destination
 
-    def restore(self, source, destination, *, mode, password=None, recovery_key=None):
+    def restore(self, source, destination, *, mode, new_password, password=None, recovery_key=None):
         self._check_deletion()
         if mode not in {"local", "portable"}:
             raise VaultError("Choose local or portable storage for the restored profile.")
-        source, destination = Path(source).absolute(), Path(destination).absolute()
-        if source.is_relative_to(destination) or destination.is_relative_to(source):
-            raise VaultError("Restore to a new independent directory outside the backup.")
-        self._new_location(Path(destination).absolute())
-        Path(destination).absolute().parent.mkdir(parents=True, exist_ok=True)
-        self.lock()
+        source, destination = Path(os.path.abspath(source)), Path(os.path.abspath(destination))
+        self._new_location(destination)
         from app.vault.engine import Vault
-        backend = Vault.restore(source, destination, password=password, recovery_key=recovery_key)
+        backend = Vault.restore(source, destination, new_password=new_password, password=password,
+                                recovery_key=recovery_key)
         try:
-            self.copies.remember(source, backend._header["profile_id"], True, portable=mode == "portable")
+            # Keep the verified destination leased while revoking the old session and switching the locator.
+            self.lock()
+            self.copies.remember(source, backend.profile_id, True, portable=mode == "portable")
             self.known_roots.add(source)
-            self._remember(ProfileLocator(backend.root, mode, True, backend._header["profile_id"]))
-            self.session = ProfileSession(backend, protected_roots=self.known_roots)
+            self._bind_workspace_budget(backend)
+            session = ProfileSession(backend, protected_roots=self.known_roots)
+            try:
+                self._remember(ProfileLocator(backend.root, mode, True, backend.profile_id),
+                               recoverable=True, replace_unreadable=True)
+            except BaseException:
+                self._load_locator(selection_required=True)
+                raise
+            self.session = session
         except BaseException:
             backend.lock()
             raise

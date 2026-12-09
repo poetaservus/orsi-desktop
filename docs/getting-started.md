@@ -45,8 +45,14 @@ New encrypted profiles use Argon2id with 256 MiB of memory and three passes. Old
 
 The new Argon2id default was benchmarked on one Windows host. Performance on low-memory hardware remains unverified. Upgrade recovery was tested by terminating the O.R.S.I. process before and after header replacement. Durability during sudden physical power loss remains unverified.
 
+To restore an encrypted backup, use the password or recovery key that belonged to that backup and choose a different password for the restored profile. O.R.S.I. creates fresh encryption keys, applies the current Argon2id defaults, and verifies the copy before selecting it. The original backup keeps its original credentials and protection. Set up a new recovery key from the restored profile's Security settings if you want recovery enabled there.
+
+Stopping the O.R.S.I. process abruptly during restore can leave an inactive encrypted staging directory at the chosen destination. Process termination was tested before and after the profile switch. Restore durability during sudden physical power loss remains unverified.
+
 To start without the app's cloud connectors or general execution, set ORSI_RESTRICTED_LOCAL=1 in the launch environment for that session. Local inference needs the optional model runtime. Exact permissions and operating-system boundaries are described in [security architecture](security-architecture.md).
 
 ## Develop
 
 The [contributing guide](../CONTRIBUTING.md) describes the focused offline test selection. Review commands before enabling shell tools or running project code supplied by others.
+
+Both archive-audit cases of `test_delete_archive_cascades_run_nodes_and_handles_managed_backup_choice` reproduced on baseline `8514f65`, with the managed backup kept and with it discarded. Both fail before restoration because the expected run audit record is unavailable. The restore changes leave these failures open. [Archive-audit test](../tests/test_privacy_security.py#L572)

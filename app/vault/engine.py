@@ -216,10 +216,7 @@ class Vault:
         except RecoveryRequired:
             raise InvalidCredentials("Password, recovery key or wrapper authentication failed.") from None
 
-    def _open_leased(self, *, password=None, recovery_key=None, on_authenticated=None, check_cancelled=lambda: None):
-        """Authenticate and verify on-disk state without changing the existing lease."""
-        if self._lease is None:
-            raise VaultLocked("An exclusive vault lease is required.")
+    def _read_authenticated_header(self, *, password, recovery_key):
         header = c.parse(f.read_bytes(self.root / "header.json", _MAX_HEADER))
         self._validate_header(header)
         self._header = header
@@ -230,6 +227,12 @@ class Vault:
         metadata = {k: v for k, v in header.items() if k != "auth"}
         if c.unseal(c.unb64(header["auth"], 40), self._key(), {"role": "header", "header": metadata}) != b"":
             raise RecoveryRequired("Invalid authenticated vault header.")
+
+    def _open_leased(self, *, password=None, recovery_key=None, on_authenticated=None, check_cancelled=lambda: None):
+        """Authenticate and verify on-disk state without changing the existing lease."""
+        if self._lease is None:
+            raise VaultLocked("An exclusive vault lease is required.")
+        self._read_authenticated_header(password=password, recovery_key=recovery_key)
         check_cancelled()
         # Presentation can begin while the vault still rejects record access.
         if on_authenticated is not None:
@@ -930,14 +933,14 @@ class Vault:
             if not hmac.compare_digest(keys, self._keys):
                 raise InvalidCredentials("Could not verify the current profile credentials.")
 
-    def _owns_rotation_directory(self, identity):
+    def _owns_staged_directory(self, identity):
         info = self.root.lstat()
         return info.st_ino != 0 and (info.st_dev, info.st_ino) == identity and self.root.resolve() == self.root
 
-    def _discard_failed_rotation(self, identity):
+    def _discard_failed_stage(self, identity):
         discard = False
         try:
-            if self._lease is not None and self._owns_rotation_directory(identity):
+            if self._lease is not None and self._owns_staged_directory(identity):
                 header = self.root / "header.json"
                 f.ordinary(header)
                 # Withdraw the header while exclusive so competing opens cannot
@@ -950,7 +953,7 @@ class Vault:
             self.lock()
         if discard:
             try:
-                if self._owns_rotation_directory(identity):
+                if self._owns_staged_directory(identity):
                     f.remove_owned_snapshot(self.root, self.root.parent)
             except (OSError, VaultError):
                 # Preserve files when ownership or safe removal cannot be verified.
@@ -961,57 +964,60 @@ class Vault:
         """Create and reopen a new generation while holding the source lease."""
         with self._mutex:
             self._require()
-            staged = Vault(destination)
-            if staged.root.is_relative_to(self.root) or self.root.is_relative_to(staged.root):
-                raise VaultError("Key rotation needs an independent profile directory.")
-            f.ordinary(staged.root)
-            source_objects = self.root / "objects"
-            target_objects = staged.root / "objects"
-            catalog = deepcopy(self._catalog)
-            # Existing snapshots remain available under the previous profile directory.
-            catalog["backups"] = []
-            spec = self._header["password"]["kdf"]
-            cost = KdfCost(spec["operations"], spec["memory_bytes"])
-            owned_directory = None
-            try:
-                staged._initialize_header(self.profile_id, password, cost)
-                header = c.canonical(staged._header)
-                state = staged._encode_catalog(catalog)
-                records = [(domain, entry) for domain in Domain for entry in catalog[domain.value].values()]
-                with f.pinned_objects(source_objects) as open_snapshot:
-                    required = len(header) + len(state)
-                    for _, entry in records:
-                        source = source_objects / (entry["object_id"] + ".bin")
-                        f.ordinary(source)
-                        required += source.stat().st_size
-                    if shutil.disk_usage(staged.root.parent).free < required + _RESERVE:
-                        raise StorageUnavailable("Insufficient disk space for a complete key rotation.")
-                    staged.root.mkdir()
-                    info = staged.root.lstat()
-                    owned_directory = info.st_dev, info.st_ino
-                    target_objects.mkdir()
-                    (staged.root / "backups").mkdir()
-                    staged._lease = f.Lease(staged.root)
-                    for domain, entry in records:
-                        object_id = entry["object_id"]
-                        name = object_id + ".bin"
-                        c.rekey_object(source_objects / name, target_objects / name, self._key(domain),
-                                       staged._key(domain), self._blob_context(object_id, domain),
-                                       entry["size"], open_snapshot=open_snapshot)
-                f.sync_directory(target_objects)
-                f.atomic_write(staged.root / "state.bin", state)
-                f.atomic_write(staged.root / "header.json", header)
-                f.sync_directory(staged.root.parent)
-                staged._open_leased(password=password)
-                if staged._catalog != catalog:
-                    raise RecoveryRequired("The rotated vault's record inventory could not be verified.")
-            except BaseException:
-                staged._discard_failed_rotation(owned_directory)
-                raise
+            staged = self._build_rekeyed_copy(destination, self._catalog, password, self._password_kdf_cost())
             try:
                 yield staged
             finally:
                 staged.lock()
+
+    def _build_rekeyed_copy(self, destination, catalog, password, cost):
+        """Stream authenticated records into a fresh vault and return it verified and leased."""
+        staged = Vault(destination)
+        if staged.root.is_relative_to(self.root) or self.root.is_relative_to(staged.root):
+            raise VaultError("Choose a new independent vault directory.")
+        f.ordinary(staged.root)
+        source_objects = self.root / "objects"
+        target_objects = staged.root / "objects"
+        catalog = deepcopy(catalog)
+        # Existing backup snapshots remain under their original directories.
+        catalog["backups"] = []
+        owned_directory = None
+        try:
+            staged._initialize_header(self._header["profile_id"], password, cost)
+            header = c.canonical(staged._header)
+            state = staged._encode_catalog(catalog)
+            records = [(domain, entry) for domain in Domain for entry in catalog[domain.value].values()]
+            with f.pinned_objects(source_objects) as open_snapshot:
+                required = len(header) + len(state)
+                for _, entry in records:
+                    source = source_objects / (entry["object_id"] + ".bin")
+                    f.ordinary(source)
+                    required += source.stat().st_size
+                if shutil.disk_usage(staged.root.parent).free < required + _RESERVE:
+                    raise StorageUnavailable("Insufficient disk space for a complete vault copy.")
+                staged.root.mkdir()
+                info = staged.root.lstat()
+                owned_directory = info.st_dev, info.st_ino
+                target_objects.mkdir()
+                (staged.root / "backups").mkdir()
+                staged._lease = f.Lease(staged.root)
+                for domain, entry in records:
+                    object_id = entry["object_id"]
+                    name = object_id + ".bin"
+                    c.rekey_object(source_objects / name, target_objects / name, self._key(domain),
+                                   staged._key(domain), self._blob_context(object_id, domain),
+                                   entry["size"], open_snapshot=open_snapshot)
+            f.sync_directory(target_objects)
+            f.atomic_write(staged.root / "state.bin", state)
+            f.atomic_write(staged.root / "header.json", header)
+            f.sync_directory(staged.root.parent)
+            staged._open_leased(password=password)
+            if staged._catalog != catalog:
+                raise RecoveryRequired("The new vault's record inventory could not be verified.")
+            return staged
+        except BaseException:
+            staged._discard_failed_stage(owned_directory)
+            raise
 
     def _cleanup(self, *, check_cancelled=lambda: None):
         self._usage_cache = None
@@ -1250,25 +1256,45 @@ class Vault:
                 self._cleanup()
 
     @classmethod
-    def restore(cls, source, destination, *, password=None, recovery_key=None):
+    def restore(cls, source, destination, *, new_password, password=None, recovery_key=None):
+        """Read an encrypted backup without modifying it and verify an independent restoration."""
         if (password is None) == (recovery_key is None):
             raise VaultError("Select exactly one restore unlock method.")
+        c.password(new_password)
         original = cls(source)
-        restored = cls(destination)
+        destination = Path(os.path.abspath(destination))
+        if destination.is_relative_to(original.root) or original.root.is_relative_to(destination):
+            raise VaultError("Restore to a new independent directory outside the backup.")
+        f.ordinary(destination)
+        if destination.exists():
+            raise FileExistsError(destination)
+        f.ordinary(original.root)
+        source_identity = original.root.stat()
+        # Windows path aliases can bypass a lexical ancestry check.
+        for parent in destination.parents:
+            try:
+                parent_identity = parent.stat()
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(parent_identity, source_identity):
+                raise VaultError("Restore to a new independent directory outside the backup.")
         try:
-            if password is not None:
-                original.unlock(password)
-            else:
-                original.unlock_with_recovery(recovery_key)
-            original.backup(destination)
-            original.lock()
-            if password is not None:
-                restored.unlock(password)
-            else:
-                restored.unlock_with_recovery(recovery_key)
-            return restored
-        except BaseException:
-            restored.lock()
-            raise
+            # Normal unlock takes a writable lease and cleans up the opened vault.
+            # Here the authenticated catalog selects the immutable objects to read.
+            original._read_authenticated_header(password=password, recovery_key=recovery_key)
+            if new_password == password:
+                raise VaultError("Choose a different password for the restored profile.")
+            if recovery_key is not None:
+                # The candidate must also differ from the password on a recovery-only backup.
+                try:
+                    original._unwrap_keys(password=new_password, recovery_key=None)
+                except InvalidCredentials:
+                    pass
+                else:
+                    raise VaultError("Choose a different password for the restored profile.")
+            state = f.read_bytes(original.root / "state.bin", c.MAX_CATALOG + 40)
+            catalog = original._decode_catalog(state, indexed=True)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            return original._build_rekeyed_copy(destination, catalog, new_password, KdfCost())
         finally:
             original.lock()

@@ -23,15 +23,16 @@ def test_deletion_removes_all_recorded_copies_domains_and_managed_backups(manage
     moved = manager.relocate(tmp_path / "moved-profile", mode="portable")
     manager.unlock(PASSWORD)
     restored = tmp_path / "restored-profile"
-    manager.restore(external, restored, mode="local", password=PASSWORD)
+    restored_password = b"synthetic restored password"
+    manager.restore(external, restored, mode="local", password=PASSWORD, new_password=restored_password)
     deleted_id = manager.locator.profile_id
     unrelated = tmp_path / "another-profile"
     manager.create(unrelated, password=PASSWORD)
     manager.vault().put("documents/keep.txt", b"unrelated profile")
-    manager.select(restored, password=PASSWORD)
+    manager.select(restored, password=restored_password)
     manager.lock()
     restarted = ProfileManager(manager.application_root)
-    restarted.unlock(PASSWORD)
+    restarted.unlock(restored_password)
     session = restarted.session
     old_path = session.path("documents/private.txt")
     stream = session.open_bytes(b"private buffer")

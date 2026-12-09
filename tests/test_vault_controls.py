@@ -160,7 +160,8 @@ def test_quota_password_recovery_backup_restore_relocation_controls(manager, tmp
     manager.unlock(recovery_key=recovery)
     assert manager.vault().read("documents/synthetic.txt") == MARKER.encode()
     manager.vault().disable_recovery(current_password=b"new synthetic password")
-    manager.restore(backup, tmp_path / "restored", mode="local", recovery_key=recovery)
+    manager.restore(backup, tmp_path / "restored", mode="local", recovery_key=recovery,
+                    new_password=b"synthetic restored password")
     assert manager.active and manager.vault().read("documents/synthetic.txt") == MARKER.encode()
     assert source.exists() and backup.exists()
 
@@ -854,10 +855,13 @@ def test_password_recovery_backup_restore_and_relocate_through_controls(qt, mana
         source = manager.locator.root
         restored = tmp_path / "control-restored"
         monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: str(backup))
+        restored_password = "synthetic restored password"
         def restore(dialog):
             fields = {w.accessibleName(): w for w in dialog.findChildren(QLineEdit)}
             fields["Restore destination"].setText(str(restored))
             fields["Backup recovery key (optional)"].setText(captured[0].hex())
+            fields["New profile password"].setText(restored_password)
+            fields["Repeat new password"].setText(restored_password)
             dialog.accept()
         modal_action(qt, page._restore, restore)
         assert manager.active and manager.locator.root == restored and source.is_dir()
@@ -869,7 +873,7 @@ def test_password_recovery_backup_restore_and_relocate_through_controls(qt, mana
         page._relocate()
         assert manager.locator.root == relocated and manager.locator.mode == "portable" and not manager.active
         assert source.is_dir() and restored.is_dir() and backup.is_dir()
-        controller.window.personal_profile_page.recovery.setText(captured[0].hex())
+        controller.window.personal_profile_page.password.setText(restored_password)
         controller.window.personal_profile_page._unlock()
         wait_for_unlock(controller)
         assert manager.active
@@ -1177,7 +1181,8 @@ def test_restore_rejects_backup_overlap_before_lock_or_directory_creation(manage
     session, selected = manager.session, manager.locator
     for target in (backup, backup / "nested" / "new-profile", backup.parent):
         with pytest.raises(VaultError):
-            manager.restore(backup, target, mode="portable", password=PASSWORD)
+            manager.restore(backup, target, mode="portable", password=PASSWORD,
+                            new_password=b"synthetic restored password")
         assert manager.active and manager.session is session and manager.locator == selected
     assert backup.exists() and not (backup / "nested").exists()
 

@@ -573,7 +573,7 @@ def test_large_image_and_backup_restore_survive_explicit_relocation(vault, tmp_p
     assert vault.read("outputs/generated.png") == image
     profile = vault.profile_id
     (tmp_path / "reinstalled").mkdir()
-    restored = Vault.restore(backup, tmp_path / "reinstalled" / "relocated", password=PASSWORD)
+    restored = Vault.restore(backup, tmp_path / "reinstalled" / "relocated", password=PASSWORD, new_password=CHANGED)
     try:
         assert restored.profile_id == profile
         assert restored.read("outputs/generated.png") == image
@@ -596,7 +596,7 @@ def test_managed_backup_count_age_and_independent_old_credentials(vault, tmp_pat
     assert not second.exists() and not third.exists() and independent.exists()
     vault.delete(("connections/key",), domain=Domain.CREDENTIAL)
     vault.change_password(CHANGED, current_password=PASSWORD)
-    restored = Vault.restore(independent, tmp_path / "restored-old", password=PASSWORD)
+    restored = Vault.restore(independent, tmp_path / "restored-old", password=PASSWORD, new_password=CHANGED)
     try:
         assert restored.read("connections/key", domain=Domain.CREDENTIAL) == SECRET
     finally:
@@ -638,7 +638,7 @@ def test_corrupt_backup_rejected_before_restore_destination_is_created(vault, tm
     path.write_bytes(raw)
     destination = tmp_path / "failed-restore"
     with pytest.raises(RecoveryRequired):
-        Vault.restore(backup, destination, password=PASSWORD)
+        Vault.restore(backup, destination, password=PASSWORD, new_password=CHANGED)
     assert not destination.exists() and path.read_bytes() == raw
 
 
@@ -667,12 +667,11 @@ def test_restore_with_recovery_and_existing_destination_preserved(vault, tmp_pat
     destination = tmp_path / "existing"
     destination.mkdir()
     (destination / "original").write_bytes(MARKER)
-    with pytest.raises(VaultError):
-        Vault.restore(backup, destination, recovery_key=recovery)
+    with pytest.raises(FileExistsError):
+        Vault.restore(backup, destination, recovery_key=recovery, new_password=CHANGED)
     assert (destination / "original").read_bytes() == MARKER
-    restored = Vault.restore(backup, tmp_path / "recovered", recovery_key=recovery)
+    restored = Vault.restore(backup, tmp_path / "recovered", recovery_key=recovery, new_password=CHANGED)
     try:
-        restored.change_password(CHANGED, recovery_key=recovery)
         reopen(restored, CHANGED)
         assert restored.read("history/item") == MARKER
     finally:

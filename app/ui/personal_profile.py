@@ -1543,23 +1543,40 @@ def restore_dialog(parent, manager, transition):
     dialog = profile_dialog(parent)
     dialog.setWindowTitle(ui_text('Restore encrypted backup'))
     layout = QVBoxLayout(dialog)
-    layout.addWidget(label(ui_text("Restore to a new directory. The backup and current source remain intact. Use the backup's password or recovery key.")))
+    layout.addWidget(label(ui_text(
+        'Use the backup password or recovery key to open the backup. The restored profile gets fresh '
+        'encryption keys and a different password. The original backup and current profile remain intact. '
+        'You can set up recovery for the restored profile after it opens.')))
     mode = combo((("Local", "local"), ("Portable", "portable")))
     path = QLineEdit(str(manager.default_location()))
     path.setAccessibleName(ui_text('Restore destination'))
     password, recovery = secret(ui_text('Backup password')), secret(ui_text('Backup recovery key (optional)'))
-    for item in (mode, path, password, recovery):
+    new_password = secret(ui_text('New profile password'))
+    repeated = secret(ui_text('Repeat new password'))
+    for item in (mode, path, password, recovery, new_password, repeated):
         layout.addWidget(item)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)
-    if dialog.exec() == QDialog.DialogCode.Accepted:
-        secret_value, key = password.text().encode(), recovery.text().strip()
-        destination, destination_mode = Path(path.text()), mode.currentData()
-        password.clear()
-        recovery.clear()
-        transition(lambda: manager.restore(source, destination, mode=destination_mode,
-            password=secret_value if not key else None, recovery_key=bytes.fromhex(key) if key else None))
-    password.clear()
-    recovery.clear()
+    accepted = dialog.exec() == QDialog.DialogCode.Accepted
+    backup_password, key_text = password.text().encode(), recovery.text().strip()
+    replacement, confirmation = new_password.text().encode(), repeated.text().encode()
+    for field in (password, recovery, new_password, repeated):
+        field.clear()
+    if not accepted:
+        return
+    if bool(backup_password) == bool(key_text):
+        parent.status.setText(ui_text('Enter the backup password or recovery key.'))
+        return
+    if not replacement or replacement != confirmation or replacement == backup_password:
+        parent.status.setText(ui_text('Enter matching new passwords that differ from the backup password.'))
+        return
+    try:
+        key = bytes.fromhex(key_text) if key_text else None
+    except ValueError:
+        parent.status.setText(ui_text('Enter a valid recovery key.'))
+        return
+    destination, destination_mode = Path(path.text()), mode.currentData()
+    transition(lambda: manager.restore(source, destination, mode=destination_mode, new_password=replacement,
+                                      password=backup_password or None, recovery_key=key))

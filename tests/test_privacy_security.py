@@ -611,7 +611,8 @@ def test_delete_archive_cascades_run_nodes_and_handles_managed_backup_choice(tmp
     finally:
         manager.lock()
     if not discard:
-        restored = Vault.restore(backup, tmp_path / "restored", password=SYNTHETIC_PASSWORD)
+        restored = Vault.restore(backup, tmp_path / "restored", password=SYNTHETIC_PASSWORD,
+                                 new_password=b"synthetic restored password")
         try:
             assert restored.record_exists(archive.key) and restored.record_exists(run_path.key)
         finally:
