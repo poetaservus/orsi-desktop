@@ -67,8 +67,8 @@ class Domain(StrEnum):
 
 @dataclass(frozen=True)
 class KdfCost:
-    operations: int = 2
-    memory_bytes: int = 64 * 1024 * 1024
+    operations: int = 3
+    memory_bytes: int = 256 * 1024 * 1024
 
     def __post_init__(self):
         if (type(self.operations) is not int or not 2 <= self.operations <= 6

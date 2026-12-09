@@ -29,7 +29,7 @@ from app.vault.migration import (CATEGORIES, CredentialCleanup, apply_credential
                                  cleanup_originals, prepare_migration, prepare_credential_import,
                                  retained_credential_fields, retained_originals)
 from app.vault.profiles import ProfileManager, public_error
-from app.vault.types import Domain, InvalidCredentials, OriginalChanged, QuotaExceeded, State, VaultError, VaultLocked
+from app.vault.types import Domain, InvalidCredentials, KdfCost, OriginalChanged, QuotaExceeded, State, VaultError, VaultLocked
 from tests.test_vault_application import Backend
 
 PASSWORD = b"synthetic phase four password"
@@ -738,6 +738,42 @@ def modal_action(qt, action, edit):
     QTimer.singleShot(0, handle)
     action()
     assert not failures, failures
+
+
+def test_legacy_profile_offers_explicit_password_kdf_upgrade(qt, manager):
+    from PySide6.QtWidgets import QLabel, QLineEdit
+    from app.ui.profile_application import ProfileApplication
+
+    manager.vault().change_password(PASSWORD, current_password=PASSWORD, cost=KdfCost(2, 64 * 1024**2))
+    header = manager.locator.root / "header.json"
+    original = header.read_bytes()
+    controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
+    try:
+        controller.start()
+        page = controller.window.personal_profile_page
+        upgrade = next(button for button in page.findChildren(QPushButton)
+                       if button.text() == "Upgrade password derivation…")
+
+        def enter(dialog, value):
+            notice = " ".join(label.text() for label in dialog.findChildren(QLabel))
+            assert "previously copied header can still unlock" in notice and "Rotate vault keys" in notice
+            field, = dialog.findChildren(QLineEdit)
+            assert field.echoMode() == QLineEdit.EchoMode.Password
+            field.setText(value)
+            dialog.accept()
+
+        modal_action(qt, upgrade.click, lambda dialog: dialog.reject())
+        assert upgrade.isEnabled() and header.read_bytes() == original
+        modal_action(qt, upgrade.click, lambda dialog: enter(dialog, "wrong synthetic password"))
+        assert "current profile password is incorrect" in page.status.text()
+        assert upgrade.isEnabled() and header.read_bytes() == original
+        modal_action(qt, upgrade.click, lambda dialog: enter(dialog, PASSWORD.decode()))
+        assert "Password derivation is up to date" in page.status.text()
+        assert not upgrade.isEnabled()
+        spec = json.loads(header.read_bytes())["password"]["kdf"]
+        assert (spec["operations"], spec["memory_bytes"]) == (3, 256 * 1024**2)
+    finally:
+        controller.shutdown()
 
 
 def test_recovery_settings_require_profile_password(qt, manager):

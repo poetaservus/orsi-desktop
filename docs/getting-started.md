@@ -41,6 +41,10 @@ The portable launcher resolves application configuration, models, state and runt
 
 Vault key rotation retains the previous encrypted profile. Recovery was tested by terminating the O.R.S.I. process before and after the active profile switched. Durability during sudden physical power loss remains unverified.
 
+New encrypted profiles use Argon2id with 256 MiB of memory and three passes. Older profiles use the parameters recorded in their headers. In **Settings → Personal profile → Security**, **Upgrade password derivation** uses your current password to rewrap the existing data keys. Previously copied headers can still unlock those data keys with their matching credentials. **Rotate vault keys** creates fresh data keys.
+
+The new Argon2id default was benchmarked on one Windows host. Performance on low-memory hardware remains unverified. Upgrade recovery was tested by terminating the O.R.S.I. process before and after header replacement. Durability during sudden physical power loss remains unverified.
+
 To start without the app's cloud connectors or general execution, set ORSI_RESTRICTED_LOCAL=1 in the launch environment for that session. Local inference needs the optional model runtime. Exact permissions and operating-system boundaries are described in [security architecture](security-architecture.md).
 
 ## Develop

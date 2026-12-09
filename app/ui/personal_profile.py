@@ -521,6 +521,8 @@ class PersonalProfilePage(QWidget):
         if self.manager.encrypted:
             self._card(ui_text('Profile password'), ui_text('Changing your password keeps existing profile data. Older backups retain their previous password.'))
             self._buttons(((ui_text('Change password…'), self._change_password),))
+            if self.manager.vault().password_kdf_upgrade_available:
+                self.kdf_upgrade_button, = self._buttons(((ui_text('Upgrade password derivation…'), self._upgrade_password_kdf),))
             self._buttons(((ui_text('Rotate vault keys…'), self._rotate_keys),))
             self._card(ui_text('Recovery key'), ui_text('Keep your recovery key somewhere accessible without this profile or its disk.'))
             self._buttons(((ui_text('Generate recovery key…'), self._recovery_key), (ui_text('Disable recovery key'), self._disable_recovery)))
@@ -1061,6 +1063,17 @@ class PersonalProfilePage(QWidget):
             return
         self._perform(lambda: self.manager.vault().change_password(value, **credentials),
                       "Password changed. Older backups keep their previous password.")
+
+    def _upgrade_password_kdf(self):
+        password = self._prompt_for_current_password(ui_text('Upgrade password derivation'), ui_text(
+            'This upgrades password derivation to at least 256 MiB and three passes using your current password. '
+            'It rewraps the existing data keys. A previously copied header can still unlock those keys with '
+            'its matching credential. Rotate vault keys creates new data keys.'))
+        if password is None:
+            return
+        if self._perform(lambda: self.manager.vault().upgrade_password_kdf(current_password=password),
+                         "Password derivation is up to date.", password_only=True):
+            self.kdf_upgrade_button.setEnabled(False)
 
     def _rotate_keys(self):
         dialog = profile_dialog(self)

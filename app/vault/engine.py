@@ -131,10 +131,13 @@ class Vault:
         self._keys = bytearray(random(64))
         self._header = {"format": c.FORMAT, "version": c.VERSION, "profile_id": profile_id,
                         "cipher": "xchacha20poly1305-secretstream", "password": {}, "recovery": None}
-        spec = c.kdf_spec(cost)
-        self._header["password"] = {"kdf": spec, "wrapped_keys": c.b64(c.seal(
-            bytes(self._keys), c.derive(password, spec), self._wrapper_context("password", spec)))}
+        self._header["password"] = self._password_wrapper(password, cost)
         self._authenticate_header(self._header)
+
+    def _password_wrapper(self, password, cost):
+        spec = c.kdf_spec(cost)
+        return {"kdf": spec, "wrapped_keys": c.b64(c.seal(
+            bytes(self._keys), c.derive(password, spec), self._wrapper_context("password", spec)))}
 
     def _authenticate_header(self, header):
         header.pop("auth", None)
@@ -469,7 +472,8 @@ class Vault:
         try:
             f.atomic_write(path, data)
         except OSError:
-            if not verify_publication or f.read_bytes(path, c.MAX_CATALOG + 40) != data:
+            limit = _MAX_HEADER if name == "header.json" else c.MAX_CATALOG + 40
+            if not verify_publication or f.read_bytes(path, limit) != data:
                 raise
             # The staging file was flushed before publication. Finish any
             # outstanding directory sync before acknowledging the replacement.
@@ -854,25 +858,49 @@ class Vault:
             catalog["quota_bytes"] = quota_bytes
             self._commit(catalog)
 
-    def _write_header(self, header):
+    def _write_header(self, header, *, verify_publication=False):
         self._authenticate_header(header)
         data = c.canonical(header)
         self._space(len(data))
-        self._replace_metadata("header.json", data)
+        self._replace_metadata("header.json", data, verify_publication=verify_publication)
         self._header = header
+
+    def _password_kdf_cost(self):
+        spec = self._header["password"]["kdf"]
+        return KdfCost(spec["operations"], spec["memory_bytes"])
+
+    def _password_kdf_upgrade_cost(self):
+        current, default = self._password_kdf_cost(), KdfCost()
+        target = KdfCost(max(current.operations, default.operations), max(current.memory_bytes, default.memory_bytes))
+        return target if target != current else None
+
+    @property
+    def password_kdf_upgrade_available(self):
+        with self._operation():
+            return self._password_kdf_upgrade_cost() is not None
+
+    def upgrade_password_kdf(self, *, current_password):
+        """Rewrap the same data keys with the current password and stronger stored costs."""
+        with self._operation():
+            self._reauthenticate_password(current_password)
+            cost = self._password_kdf_upgrade_cost()
+            if cost is None:
+                return False
+            header = deepcopy(self._header)
+            header["password"] = self._password_wrapper(current_password, cost)
+            self._write_header(header, verify_publication=True)
+            return True
 
     def change_password(self, new_password, *, current_password=None, recovery_key=None, cost=None):
         """Install a user-supplied password while retaining any recovery credential."""
         c.password(new_password)
         with self._operation():
             self._reauthenticate(current_password, recovery_key=recovery_key)
-            old = self._header["password"]["kdf"]
-            cost = KdfCost(old["operations"], old["memory_bytes"]) if cost is None else cost
+            cost = self._password_kdf_cost() if cost is None else cost
             if not isinstance(cost, KdfCost):
                 raise VaultError("Invalid password derivation policy.")
-            header, spec = deepcopy(self._header), c.kdf_spec(cost)
-            header["password"] = {"kdf": spec, "wrapped_keys": c.b64(c.seal(
-                bytes(self._keys), c.derive(new_password, spec), self._wrapper_context("password", spec)))}
+            header = deepcopy(self._header)
+            header["password"] = self._password_wrapper(new_password, cost)
             self._write_header(header)
 
     def generate_recovery_key(self, *, current_password=None):
