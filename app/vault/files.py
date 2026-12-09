@@ -1,5 +1,6 @@
 """Owned vault files, exclusive process lease and atomic ciphertext publication."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -7,18 +8,16 @@ from uuid import uuid4
 
 from app.runtime.cancellation import CancellationToken
 from app.state.atomic import replace_state_file
-from app.vault.types import RecoveryRequired, StorageUnavailable, VaultBusy
+from app.vault.types import OriginalChanged, RecoveryRequired, StorageUnavailable, VaultBusy
 
 
 def remove_verified_original(path, digest, limit):
     """Delete the exact verified regular file, keeping Windows write/delete locks held."""
-    from hashlib import sha256
-    from app.vault.types import OriginalChanged
     path = Path(path).absolute()
     ordinary(path)
     if os.name != "nt":
         identity = path.stat()
-        if identity.st_nlink != 1 or sha256(read_bytes(path, limit)).hexdigest() != digest:
+        if identity.st_nlink != 1 or hashlib.sha256(read_bytes(path, limit)).hexdigest() != digest:
             raise OriginalChanged("Original changed before cleanup.")
         if path.stat() != identity:
             raise OriginalChanged("Original changed before cleanup.")
@@ -45,7 +44,7 @@ def remove_verified_original(path, digest, limit):
             descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
             transferred = True
             with os.fdopen(descriptor, "rb") as stream:
-                measured = sha256()
+                measured = hashlib.sha256()
                 while chunk := stream.read(1024 * 1024):
                     measured.update(chunk)
                 if measured.hexdigest() != digest:
@@ -97,6 +96,103 @@ def read_bytes(path, limit, *, open_snapshot=None):
     return data
 
 
+def original_snapshot(path, limit):
+    """Capture original bytes and file identity from the same bounded handle."""
+    with snapshot(path, limit) as source:
+        return _read_original(source, limit)
+
+
+def _read_original(source, limit):
+    info = os.fstat(source.fileno())
+    if info.st_nlink != 1 or info.st_ino == 0:
+        raise OriginalChanged("The original is not an identifiable, unshared file.")
+    data = source.read(limit + 1)
+    if len(data) > limit:
+        raise RecoveryRequired("Original file exceeds its safe size limit.")
+    return data, (info.st_dev, info.st_ino)
+
+
+def _original_permissions(source):
+    if os.name != "nt":
+        return stat.S_IMODE(os.fstat(source.fileno()).st_mode)
+
+    import msvcrt
+    import pywintypes
+    import win32security
+
+    try:
+        info = win32security.DACL_SECURITY_INFORMATION
+        descriptor = win32security.GetSecurityInfo(
+            msvcrt.get_osfhandle(source.fileno()), win32security.SE_FILE_OBJECT, info)
+        return win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(descriptor, 1, info)
+    except pywintypes.error:
+        raise StorageUnavailable("Cannot read the original file's access permissions.") from None
+
+
+def _write_original_replacement(path, data, permissions):
+    """Create the stage without making retained configuration more accessible."""
+    if os.name != "nt":
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fchmod(output.fileno(), permissions)
+            os.fsync(output.fileno())
+        return
+
+    import pywintypes
+    import win32con
+    import win32file
+    import win32security
+
+    try:
+        security = pywintypes.SECURITY_ATTRIBUTES()
+        security.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(permissions, 1)
+        with closing(win32file.CreateFile(str(path), win32con.GENERIC_WRITE, 0, security,
+                                          win32con.CREATE_NEW, win32con.FILE_ATTRIBUTE_NORMAL, None)) as handle:
+            if win32file.WriteFile(handle, data) != (0, len(data)):
+                raise OSError("The credential replacement was not written completely.")
+            win32file.FlushFileBuffers(handle)
+    except pywintypes.error:
+        raise StorageUnavailable("Cannot stage the credential replacement with its original permissions.") from None
+
+
+def rewrite_verified_original(path, digest, identity, limit, rewrite):
+    """Stage an edit and recheck the selected file just before atomic publication."""
+    guard = nullcontext()
+    if os.name == "nt":
+        from app.execution.windows_filesystem import pinned_parent
+        guard = pinned_parent(path, CancellationToken())
+
+    def check(data, actual_identity, expected_identity):
+        if ((expected_identity is not None and actual_identity != expected_identity)
+                or hashlib.sha256(data).hexdigest() != digest):
+            raise OriginalChanged("Original credential configuration changed before cleanup.")
+
+    with guard:
+        with snapshot(path, limit) as source:
+            data, current_identity = _read_original(source, limit)
+            check(data, current_identity, identity)
+            permissions = _original_permissions(source)
+
+        def before_replace():
+            with snapshot(path, limit) as source:
+                current, actual_identity = _read_original(source, limit)
+                check(current, actual_identity, current_identity)
+                if _original_permissions(source) != permissions:
+                    raise OriginalChanged("Original credential permissions changed before cleanup.")
+
+        replacement = rewrite(data)
+        try:
+            atomic_write(path, replacement, before_replace=before_replace,
+                         write_staged=lambda staged, content: _write_original_replacement(staged, content, permissions))
+        except OSError:
+            # A write can report an error after the name was replaced. Verify
+            # the exact replacement before reporting that cleanup failed.
+            if read_bytes(path, limit) != replacement:
+                raise
+
+
 @contextmanager
 def pinned_objects(directory):
     """Hold the vault directory stable while its direct files are opened."""
@@ -142,15 +238,23 @@ def sync_directory(path):
             os.close(descriptor)
 
 
-def atomic_write(path, data):
+def atomic_write(path, data, *, before_replace=None, write_staged=None):
     ordinary(path.parent)
     pending = path.parent / (".pending-" + uuid4().hex)
     try:
-        with pending.open("xb") as output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
-        replace_state_file(pending, path)
+        if write_staged is None:
+            with pending.open("xb") as output:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+        else:
+            write_staged(pending, data)
+        if before_replace is None:
+            replace_state_file(pending, path)
+        else:
+            before_replace()
+            # A failed publication must be retried with a fresh source check.
+            os.replace(pending, path)
         sync_directory(path.parent)
     finally:
         pending.unlink(missing_ok=True)

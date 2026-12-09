@@ -1,4 +1,5 @@
 """Phase 4 focused synthetic controls, migration and UI; no provider or model calls."""
+import codecs
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -24,10 +25,11 @@ from app.state.storage import JsonStore
 from app.vault.attachments import VaultAttachmentStore
 from app.vault.credentials import CredentialPolicy, CredentialProvider, SessionCredentialProvider
 from app.vault.engine import Vault
-from app.vault.migration import (CATEGORIES, apply_migration, cleanup_originals, prepare_migration,
-                                 prepare_credential_import, retained_originals)
+from app.vault.migration import (CATEGORIES, CredentialCleanup, apply_credential_import, apply_migration,
+                                 cleanup_originals, prepare_migration, prepare_credential_import,
+                                 retained_credential_fields, retained_originals)
 from app.vault.profiles import ProfileManager, public_error
-from app.vault.types import Domain, InvalidCredentials, QuotaExceeded, State, VaultError, VaultLocked
+from app.vault.types import Domain, InvalidCredentials, OriginalChanged, QuotaExceeded, State, VaultError, VaultLocked
 from tests.test_vault_application import Backend
 
 PASSWORD = b"synthetic phase four password"
@@ -355,6 +357,156 @@ def test_credential_import_separate_consent_and_field_only_cleanup(manager, tmp_
     cleanup_originals(manager.session, receipt, (str(source),), consent=True)
     assert json.loads(source.read_text()) == {"public_setting": "preserve"}
     ciphertext(manager.locator.root)
+
+
+def test_credential_removal_follows_verified_commit_and_preserves_other_json_tokens(manager, tmp_path, monkeypatch):
+    from app.vault import files
+
+    source = tmp_path / "credential.json"
+    member = json.dumps("api_key") + " : " + json.dumps(SECRET) + ","
+    text = '{\r\n"nested":{"api_key":"keep nested value"},\r\n' + member + '\r\n"number":1.230000000000000001e8\r\n}'
+    original = codecs.BOM_UTF16_BE + text.encode("utf-16-be")
+    source.write_bytes(original)
+    plan = prepare_credential_import(source, "cloud", "api_key", consent=True)
+    atomic_write = files.atomic_write
+    verified = []
+
+    def assert_committed(path, data, **kwargs):
+        if path == source:
+            vault = manager.vault()
+            receipt = json.loads(vault.read("migration/" + plan.identity + ".json"))
+            verified.append(receipt["verified"])
+            assert vault.read("cloud/api_key", domain=Domain.CREDENTIAL) == SECRET.encode()
+            assert source.read_bytes() == original
+        return atomic_write(path, data, **kwargs)
+
+    monkeypatch.setattr(files, "atomic_write", assert_committed)
+    result = apply_credential_import(manager.session, plan, remove_field=True)
+    assert verified == [True] and result.cleanup == CredentialCleanup.REMOVED
+    assert source.read_bytes() == codecs.BOM_UTF16_BE + text.replace(member, "").encode("utf-16-be")
+    assert retained_credential_fields(manager.session, result.receipt) == ()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows source access permissions")
+def test_credential_cleanup_preserves_restricted_access_on_stage_and_original(manager, tmp_path, monkeypatch):
+    import win32security
+    from app.execution.windows_filesystem import write_private_recovery_file
+
+    source = tmp_path / "restricted.json"
+    write_private_recovery_file(source, json.dumps({"api_key": SECRET, "another_credential": MARKER}).encode())
+
+    def permissions(path):
+        flags = win32security.DACL_SECURITY_INFORMATION
+        descriptor = win32security.GetFileSecurity(str(path), flags)
+        return win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(descriptor, 1, flags)
+
+    expected = permissions(source)
+    replace = os.replace
+    stages = []
+
+    def verify_stage(staged, destination):
+        if destination == source:
+            stages.append(permissions(staged))
+        return replace(staged, destination)
+
+    monkeypatch.setattr(os, "replace", verify_stage)
+    plan = prepare_credential_import(source, "cloud", "api_key", consent=True)
+    result = apply_credential_import(manager.session, plan, remove_field=True)
+    assert result.cleanup == CredentialCleanup.REMOVED
+    assert stages == [expected] and permissions(source) == expected
+    assert json.loads(source.read_text()) == {"another_credential": MARKER}
+
+
+@pytest.mark.parametrize("change", ["contents", "same-bytes replacement"])
+def test_credential_cleanup_refuses_source_changes_during_staging(manager, tmp_path, monkeypatch, change):
+    from app.vault import files
+
+    source = tmp_path / "credential.json"
+    original = json.dumps({"api_key": SECRET, "setting": "before"}).encode()
+    changed = json.dumps({"api_key": SECRET, "setting": "after"}).encode()
+    source.write_bytes(original)
+    plan = prepare_credential_import(source, "cloud", "api_key", consent=True)
+    atomic_write = files.atomic_write
+
+    def edit_before_publication(path, data, **kwargs):
+        if path == source:
+            before_replace = kwargs["before_replace"]
+
+            def edit():
+                if change == "contents":
+                    source.write_bytes(changed)
+                else:
+                    replacement = source.with_suffix(".replacement")
+                    replacement.write_bytes(original)
+                    replacement.replace(source)
+                before_replace()
+
+            kwargs["before_replace"] = edit
+        return atomic_write(path, data, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(files, "atomic_write", edit_before_publication)
+        result = apply_credential_import(manager.session, plan, remove_field=True)
+    assert result.cleanup == CredentialCleanup.FAILED
+    assert source.read_bytes() == (changed if change == "contents" else original)
+    assert manager.vault().read("cloud/api_key", domain=Domain.CREDENTIAL) == SECRET.encode()
+    assert retained_credential_fields(manager.session, result.receipt) == ((str(source), "api_key"),)
+    with pytest.raises(OriginalChanged):
+        cleanup_originals(manager.session, result.receipt, [str(source)], consent=True)
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_credential_cleanup_checks_publication_and_keeps_receipt_for_retry(manager, tmp_path, monkeypatch, published):
+    source = tmp_path / "credential.json"
+    original = json.dumps({"unrelated": "keep", "api_key": SECRET}).encode()
+    source.write_bytes(original)
+    plan = prepare_credential_import(source, "cloud", "api_key", consent=True)
+    replace = os.replace
+
+    def deny_publication(staged, destination):
+        if destination == source:
+            if published:
+                replace(staged, destination)
+            raise PermissionError("synthetic original write failure")
+        return replace(staged, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", deny_publication)
+        result = apply_credential_import(manager.session, plan, remove_field=True)
+    assert not list(tmp_path.glob(".pending-*"))
+    assert manager.vault().read("cloud/api_key", domain=Domain.CREDENTIAL) == SECRET.encode()
+
+    if published:
+        assert result.cleanup == CredentialCleanup.REMOVED
+    else:
+        assert result.cleanup == CredentialCleanup.FAILED and source.read_bytes() == original
+        assert retained_credential_fields(manager.session, result.receipt) == ((str(source), "api_key"),)
+        with pytest.raises(VaultError):
+            cleanup_originals(manager.session, result.receipt, (str(source),))
+        assert cleanup_originals(manager.session, result.receipt, (str(source),), consent=True) == 1
+    assert json.loads(source.read_text()) == {"unrelated": "keep"}
+    assert retained_credential_fields(manager.session, result.receipt) == ()
+
+
+def test_credential_import_vault_write_failure_leaves_source_untouched(manager, tmp_path, monkeypatch):
+    source = tmp_path / "credential.json"
+    original = json.dumps({"api_key": SECRET}).encode()
+    source.write_bytes(original)
+    plan = prepare_credential_import(source, "cloud", "api_key", consent=True)
+    vault = manager.vault()
+    write_batch = vault.write_batch
+
+    def fail_credential(writes, *, domain=Domain.PERSONAL, **kwargs):
+        if domain == Domain.CREDENTIAL:
+            raise OSError("synthetic vault write failure")
+        return write_batch(writes, domain=domain, **kwargs)
+
+    monkeypatch.setattr(vault, "write_batch", fail_credential)
+    with pytest.raises(OSError):
+        apply_credential_import(manager.session, plan, remove_field=True)
+    assert source.read_bytes() == original and vault.list_paths(domain=Domain.CREDENTIAL) == ()
+    with pytest.raises(VaultError):
+        cleanup_originals(manager.session, "migration/" + plan.identity + ".json", (str(source),), consent=True)
 
 
 def build_synthetic(**kwargs):
@@ -1208,13 +1360,21 @@ def test_import_key_applies_selected_policy_to_renewed_session(qt, manager, tmp_
         page = controller.window.personal_profile_page
         old_session = manager.session
         page.policy.setCurrentIndex(0 if policy == CredentialPolicy.ASK else 1)
-        page.consent.setChecked(True)
-        page._import_key()
+        import_button = next(button for button in page.findChildren(QPushButton) if button.text() == "Import credential…")
+        modal_action(qt, import_button.click, lambda dialog: dialog.reject())
+        assert manager.session is old_session and manager.vault().list_paths(domain=Domain.CREDENTIAL) == ()
+
+        remove = policy == CredentialPolicy.SAVED
+        choice = "Import and remove this field" if remove else "Import and keep the original"
+        modal_action(qt, import_button.click, lambda dialog: next(
+            button for button in dialog.findChildren(QPushButton) if button.text() == choice).click())
         assert manager.session is not old_session and not old_session._active
         page = controller.window.personal_profile_page
         assert page.provider.policy(page.connection) == policy
         assert manager.settings().load()["credential_policy"] == str(policy)
-        assert json.loads(source.read_text()) == {"api_key": SECRET, "unrelated": "preserve"}
+        expected = {"unrelated": "preserve"} if remove else {"api_key": SECRET, "unrelated": "preserve"}
+        assert json.loads(source.read_text()) == expected
+        assert ("field was removed" if remove else "plaintext original was kept") in page.status.text()
         if policy == CredentialPolicy.SAVED:
             monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: pytest.fail("Imported saved key prompted again"))
             assert controller.window._ensure_cloud_ready()
@@ -1224,6 +1384,65 @@ def test_import_key_applies_selected_policy_to_renewed_session(qt, manager, tmp_
             monkeypatch.setattr(controller.window, "_saved_cloud_key_choice", lambda: "manual")
             monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: (prompted.append(True) or "", False))
             assert not controller.window._ensure_cloud_ready() and prompted
+    finally:
+        controller.shutdown()
+        controller.window.close()
+        qt.removeEventFilter(controller)
+
+
+@pytest.mark.parametrize("earlier_receipt", [False, True])
+def test_review_retained_credential_imports_supports_opt_in_cleanup(qt, manager, tmp_path, monkeypatch, earlier_receipt):
+    from PySide6.QtWidgets import QFileDialog, QListWidget
+    import app.ui.personal_profile as controls
+    from app.ui.profile_application import ProfileApplication
+
+    source = tmp_path / "credential.json"
+    original = json.dumps({"api_key": SECRET, "unrelated": "preserve"})
+    source.write_text(original)
+    if earlier_receipt:
+        plan = prepare_credential_import(source, "cloud", "api_key", consent=True)
+        key = apply_migration(manager.session, plan)
+        vault = manager.vault()
+        receipt = json.loads(vault.read(key))
+        del receipt["originals"][0]["file_identity"]
+        vault.put(key, json.dumps(receipt).encode())
+    else:
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(source), ""))
+    monkeypatch.setattr(controls, "confirm", lambda *a: True)
+    controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
+    try:
+        controller.start()
+        page = controller.window.personal_profile_page
+        if not earlier_receipt:
+            replace = os.replace
+
+            def deny_publication(staged, destination):
+                if destination == source:
+                    raise PermissionError("synthetic original write failure")
+                return replace(staged, destination)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "replace", deny_publication)
+                modal_action(qt, page._import_key, lambda dialog: next(button for button in dialog.findChildren(QPushButton)
+                    if button.text() == "Import and remove this field").click())
+            page = controller.window.personal_profile_page
+            assert "plaintext field remains in the source" in page.status.text()
+            assert manager.vault().read(page.connection + "/api_key", domain=Domain.CREDENTIAL) == SECRET.encode()
+        assert source.read_text() == original
+        review_button = next(button for button in page.findChildren(QPushButton)
+                             if button.text() == "Review retained credential imports…")
+
+        def cleanup(dialog):
+            listing, = dialog.findChildren(QListWidget)
+            assert listing.count() == 1
+            assert str(source) in listing.item(0).text() and "api_key" in listing.item(0).text()
+            assert SECRET not in listing.item(0).text()
+            listing.setCurrentRow(0)
+            next(button for button in dialog.findChildren(QPushButton) if button.text() == "Remove selected field").click()
+
+        modal_action(qt, review_button.click, cleanup)
+        assert json.loads(source.read_text()) == {"unrelated": "preserve"}
+        assert "Selected credential field removed" in page.status.text()
     finally:
         controller.shutdown()
         controller.window.close()

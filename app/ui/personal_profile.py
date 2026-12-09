@@ -850,6 +850,7 @@ class PersonalProfilePage(QWidget):
         if not self.manager.encrypted:
             self._card(ui_text('Session credentials'), ui_text('Enter a key when selecting Cloud. It is released on leaving Cloud, closing this profile or exiting. Saved credentials require an encrypted profile.'))
             return
+        self._buttons(((ui_text('Review retained credential imports…'), lambda: self._originals(credentials_only=True)),))
         self.provider = getattr(self.window.inference, "credential_provider", None)
         self.connection = getattr(self.window.inference, "connection_id", "cloud-chat")
         if self.provider is None:
@@ -896,6 +897,7 @@ class PersonalProfilePage(QWidget):
         buttons.addWidget(self.credential_delete)
         credential_actions.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.layout.addWidget(AdaptiveRow([self.consent, credential_actions], trailing=True))
+        self._buttons(((ui_text('Import credential…'), self._import_key),))
         self.kind.currentIndexChanged.connect(self._credential_kind_changed)
         self.manager.session.register(clear=lambda: (self.key.clear(), self.consent.setChecked(False)))
 
@@ -944,24 +946,47 @@ class PersonalProfilePage(QWidget):
                 self._refresh_credential_status()))
 
     def _import_key(self):
-        if not self.consent.isChecked() or self.provider is None:
-            self.status.setText(ui_text('Select explicit encrypted-save consent before importing a credential.'))
+        if self.provider is None:
             return
         source, _ = QFileDialog.getOpenFileName(self, ui_text('Import credential without displaying its value'), "", "Credential JSON (*.json)")
         if not source:
             return
-        from app.vault.migration import prepare_credential_import, apply_migration
+        remove_field = self._choose_credential_cleanup()
+        if remove_field is None:
+            return
+        from app.vault.migration import prepare_credential_import, apply_credential_import
         kind, connection, policy = self.kind.currentData(), self.connection, self.policy.currentData()
         self.consent.setChecked(False)
         def migrate():
             plan = prepare_credential_import(source, connection, kind, consent=True)
-            apply_migration(self.manager.session, plan, replace=True)
+            result = apply_credential_import(self.manager.session, plan, remove_field=remove_field, replace=True)
             # Reload revokes this page's old provider before importing. Configure
             # the renewed session; the rebuilt app loads the same persisted policy.
             from app.vault.credentials import CredentialProvider
             CredentialProvider(self.manager.session).configure(connection, policy)
             self.manager.configure(credential_policy=str(policy))
+            return result
         self.reload_requested.emit(migrate)
+
+    def _choose_credential_cleanup(self):
+        dialog = profile_dialog(self)
+        dialog.setWindowTitle(ui_text('Import credential'))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label(ui_text(
+            'The selected credential will be saved encrypted in this profile. Removing its field from the source '
+            'cannot guarantee physical erasure.')))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        remove = buttons.addButton(ui_text('Import and remove this field'), QDialogButtonBox.ButtonRole.DestructiveRole)
+        keep = buttons.addButton(ui_text('Import and keep the original'), QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        keep.clicked.connect(dialog.accept)
+        remove.clicked.connect(lambda: dialog.done(2))
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        result = dialog.exec()
+        if result == QDialog.DialogCode.Rejected:
+            return None
+        return result == 2
 
     def _quota_controls(self):
         self.quota_controls = QWidget(self)
@@ -1281,41 +1306,58 @@ class PersonalProfilePage(QWidget):
             apply_migration(self.manager.session, prepare_folder_import(source))
         self.reload_requested.emit(copy)
 
-    def _originals(self):
-        from app.vault.migration import retained_originals, cleanup_originals
+    def _originals(self, *, credentials_only=False):
+        from app.vault.migration import retained_originals, retained_credential_fields, cleanup_originals
         dialog = profile_dialog(self)
-        dialog.setWindowTitle(ui_text('Retained plaintext originals'))
+        dialog.setWindowTitle(ui_text('Retained credential imports') if credentials_only else ui_text('Retained plaintext originals'))
         dialog.resize(720, 430)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(label(ui_text('These originals remain outside the profile. Select specific originals to remove. Credential cleanup removes only its imported JSON field. Exports and independent backups are not swept. Deletion does not guarantee physical erasure on an SSD.')))
+        layout.addWidget(label(ui_text(
+            'Review credentials that were imported from plaintext. Cleanup removes only the selected JSON field '
+            'and cannot guarantee physical erasure.') if credentials_only else ui_text(
+            'These originals remain outside the profile. Select specific originals to remove. Credential cleanup '
+            'removes only its imported JSON field. Exports and independent backups are not swept. Deletion does '
+            'not guarantee physical erasure on an SSD.')))
         listing = QListWidget()
-        listing.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        listing.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection if credentials_only
+                                 else QAbstractItemView.SelectionMode.ExtendedSelection)
         listing.setAccessibleName(ui_text('Retained original locations'))
         layout.addWidget(listing)
         vault = self.manager.vault()
         for key in vault.list_paths():
             if key.startswith("migration/"):
                 try:
-                    originals = retained_originals(self.manager.session, key)
+                    originals = (retained_credential_fields(self.manager.session, key) if credentials_only
+                                 else ((path, None) for path in retained_originals(self.manager.session, key)))
                 except VaultError:
                     continue
-                for path in originals:
-                    item = QListWidgetItem(path)
+                for path, field in originals:
+                    item = QListWidgetItem(ui_text('{path} · {field}', path=path, field=field) if field else path)
                     item.setData(Qt.ItemDataRole.UserRole, (key, path))
                     listing.addItem(item)
-        remove = QPushButton(ui_text('Remove selected verified originals'))
+        feedback = label("") if credentials_only else None
+        if feedback is not None:
+            layout.addWidget(feedback)
+        remove = QPushButton(ui_text('Remove selected field') if credentials_only else ui_text('Remove selected verified originals'))
         layout.addWidget(remove)
         def cleanup():
             selected = {}
             for item in listing.selectedItems():
                 key, path = item.data(Qt.ItemDataRole.UserRole)
                 selected.setdefault(key, []).append(path)
-            if selected and confirm(dialog, ui_text('Remove originals'), ui_text('Remove only the selected originals after rechecking their protected copies? This cannot guarantee physical erasure.')):
+            title = ui_text('Remove credential field') if credentials_only else ui_text('Remove originals')
+            message = (ui_text('Remove only the selected JSON field after rechecking its encrypted copy? This cannot guarantee physical erasure.')
+                       if credentials_only else ui_text(
+                           'Remove only the selected originals after rechecking their protected copies? This cannot guarantee physical erasure.'))
+            if selected and confirm(dialog, title, message):
                 def action():
                     for key, paths in selected.items():
                         cleanup_originals(self.manager.session, key, paths, consent=True)
                     dialog.accept()
-                self._perform(action, "Selected originals removed. Outside exports and independent backups remain.")
+                success = ('Selected credential field removed from its source.' if credentials_only
+                           else 'Selected originals removed. Outside exports and independent backups remain.')
+                if not self._perform(action, success) and feedback is not None:
+                    feedback.setText(ui_text('The plaintext field could not be removed.') + " " + self.status.text())
         remove.clicked.connect(cleanup)
         dialog.exec()
 

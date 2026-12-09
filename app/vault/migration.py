@@ -1,9 +1,12 @@
 """Opt-in snapshots, atomic import, verification and separately authorized cleanup."""
 import base64
+import codecs
 from dataclasses import dataclass, field
+from enum import StrEnum
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import time
 from uuid import uuid4
 
@@ -27,6 +30,7 @@ _PREFERENCES = ("ui_preferences_v1.json", "local_model_selection_v1.json", "clou
 _TREES = {"personality": ("personality",), "templates": ("templates", "instructions"),
           "documents": ("documents",), "memory": ("memory", "context", "indexes"), "drafts": ("drafts", "recovery")}
 _LIMIT = 512 * 1024 * 1024
+_JSON_WHITESPACE = re.compile(r"[ \t\r\n]*")
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,7 @@ class Original:
     domain: Domain = Domain.PERSONAL
     # Credential cleanup removes only the chosen JSON field, preserving config.
     credential_field: str | None = None
+    file_identity: tuple[int, int] | None = None
 
 
 @dataclass
@@ -50,6 +55,19 @@ class MigrationPlan:
     @property
     def size_bytes(self):
         return sum(len(w.source) for w in (*self.writes, *self.credential_writes))
+
+
+class CredentialCleanup(StrEnum):
+    KEPT = "kept"
+    REMOVED = "removed"
+    FAILED = "failed"
+    UNCONFIRMED = "unconfirmed"
+
+
+@dataclass(frozen=True)
+class CredentialImportResult:
+    receipt: str
+    cleanup: CredentialCleanup
 
 
 def _bytes(path):
@@ -204,7 +222,7 @@ def prepare_credential_import(source, connection, kind, *, field_name=None, cons
     if consent is not True or kind not in {"api_key", "access_token", "refresh_token", "login_token"}:
         raise VaultError("Importing a credential requires explicit save consent.")
     source = Path(source).absolute()
-    raw = _bytes(source)
+    raw, identity = files.original_snapshot(source, _LIMIT)
     field_name = field_name or kind
     value = json.loads(raw)
     if not isinstance(value, dict) or field_name not in value:
@@ -213,7 +231,7 @@ def prepare_credential_import(source, connection, kind, *, field_name=None, cons
     key = _connection(connection) + "/" + kind
     plan = MigrationPlan(("credentials",))
     plan.credential_writes.append(RecordWrite(key, secret))
-    plan.originals.append(Original(source, sha256(raw).hexdigest(), key, Domain.CREDENTIAL, field_name))
+    plan.originals.append(Original(source, sha256(raw).hexdigest(), key, Domain.CREDENTIAL, field_name, identity))
     return plan
 
 
@@ -228,7 +246,11 @@ def apply_migration(session, plan, *, replace=False):
                 raise MigrationConflict("A destination already contains different data. Explicit replacement is required.")
         # Refuse a changed source before publication. No originals are removed here.
         for item in plan.originals:
-            if sha256(_bytes(item.path)).hexdigest() != item.digest:
+            if item.file_identity is None:
+                data, identity = _bytes(item.path), None
+            else:
+                data, identity = files.original_snapshot(item.path, _LIMIT)
+            if identity != item.file_identity or sha256(data).hexdigest() != item.digest:
                 raise OriginalChanged("An original changed before import. Prepare it again.")
         pending = {"version": 1, "verified": False, "categories": list(plan.categories), "originals": [], "records": []}
         vault.put(receipt_key, json.dumps(pending).encode(), expires_at=int(time.time()) + 86400)
@@ -245,29 +267,106 @@ def apply_migration(session, plan, *, replace=False):
                 raise UnverifiedMigration("Import verification did not finish. Originals were preserved.")
         receipt = {**pending, "verified": True, "records": records, "originals": [
             {"path": str(o.path), "digest": o.digest, "target": o.target, "domain": o.domain.value,
-             "field": o.credential_field} for o in plan.originals]}
+             "field": o.credential_field, **({"file_identity": o.file_identity} if o.file_identity is not None else {})}
+            for o in plan.originals]}
         vault.put(receipt_key, json.dumps(receipt).encode())
     return receipt_key
 
 
-def retained_originals(session, receipt_key):
+def apply_credential_import(session, plan, *, remove_field, replace=False):
+    if type(remove_field) is not bool or plan.categories != ("credentials",) or len(plan.originals) != 1:
+        raise VaultError("Choose whether to remove the imported credential field or keep the source.")
+    original = plan.originals[0]
+    if (original.credential_field is None or original.domain != Domain.CREDENTIAL or len(plan.credential_writes) != 1
+            or plan.credential_writes[0].path != original.target):
+        raise VaultError("Credential cleanup requires the original field and its encrypted destination.")
+    with session.operation():
+        receipt = apply_migration(session, plan, replace=replace)
+        if not remove_field:
+            return CredentialImportResult(receipt, CredentialCleanup.KEPT)
+        try:
+            cleanup_originals(session, receipt, (str(original.path),), consent=True)
+        except (OSError, ValueError, VaultError):
+            status = (CredentialCleanup.FAILED if _credential_field_present(original.path, original.credential_field)
+                      else CredentialCleanup.UNCONFIRMED)
+            return CredentialImportResult(receipt, status)
+        return CredentialImportResult(receipt, CredentialCleanup.REMOVED)
+
+
+def _credential_field_present(path, field_name):
+    try:
+        value = json.loads(_bytes(path))
+    except (OSError, ValueError, VaultError):
+        return None
+    return field_name in value if isinstance(value, dict) else None
+
+
+def _retained_originals(session, receipt_key, *, credentials_only=False):
     with session.operation() as vault:
         receipt = json.loads(vault.read(receipt_key))
         if not receipt.get("verified"):
             raise UnverifiedMigration("Import is not verified. Original cleanup is unavailable.")
         remaining = []
         for item in receipt["originals"]:
-            source = Path(item["path"])
-            if not source.is_file():
+            if credentials_only and item["field"] is None:
                 continue
-            if item["field"] is not None:
-                try:
-                    if item["field"] not in json.loads(_bytes(source)):
-                        continue
-                except (OSError, ValueError):
-                    pass
-            remaining.append(item["path"])
+            source = Path(item["path"])
+            try:
+                if not source.is_file():
+                    continue
+            except OSError:
+                if item["field"] is None:
+                    raise
+            if item["field"] is not None and _credential_field_present(source, item["field"]) is False:
+                continue
+            remaining.append(item)
         return tuple(remaining)
+
+
+def retained_originals(session, receipt_key):
+    return tuple(item["path"] for item in _retained_originals(session, receipt_key))
+
+
+def retained_credential_fields(session, receipt_key):
+    return tuple((item["path"], item["field"])
+                 for item in _retained_originals(session, receipt_key, credentials_only=True))
+
+
+def _without_credential_field(data, field_name):
+    """Remove one top-level member while preserving every other JSON token."""
+    encoding = json.detect_encoding(data)
+    if encoding in ("utf-16", "utf-32"):
+        big_endian = data.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF32_BE))
+        encoding += "-be" if big_endian else "-le"
+    text = data.decode(encoding, errors="surrogatepass")
+    start = _JSON_WHITESPACE.match(text, int(text.startswith("\ufeff"))).end()
+    decoder = json.JSONDecoder(parse_int=str, parse_float=str)
+    if not isinstance(decoder.raw_decode(text, start)[0], dict):
+        raise OriginalChanged("The credential original no longer contains a JSON object.")
+
+    cursor = _JSON_WHITESPACE.match(text, start + 1).end()
+    previous_comma, removal = None, None
+    while text[cursor] != "}":
+        name, key_end = decoder.raw_decode(text, cursor)
+        colon = _JSON_WHITESPACE.match(text, key_end).end()
+        value_start = _JSON_WHITESPACE.match(text, colon + 1).end()
+        _, value_end = decoder.raw_decode(text, value_start)
+        separator = _JSON_WHITESPACE.match(text, value_end).end()
+        if name == field_name:
+            if removal is not None:
+                raise VaultError("The original contains more than one field with the selected name.")
+            if text[separator] == ",":
+                removal = cursor, separator + 1
+            else:
+                removal = previous_comma if previous_comma is not None else cursor, value_end
+        if text[separator] == "}":
+            break
+        previous_comma = separator
+        cursor = _JSON_WHITESPACE.match(text, separator + 1).end()
+    if removal is None:
+        raise OriginalChanged("The credential field is no longer present in the original.")
+    start, end = removal
+    return (text[:start] + text[end:]).encode(encoding, errors="surrogatepass")
 
 
 def cleanup_originals(session, receipt_key, selected, *, consent=False):
@@ -285,20 +384,23 @@ def cleanup_originals(session, receipt_key, selected, *, consent=False):
         chosen = [o for o in receipt["originals"] if o["path"] in selected]
         for item in chosen:
             path = Path(item["path"])
-            if path.is_relative_to(vault.root) or sha256(_bytes(path)).hexdigest() != item["digest"]:
+            if path.is_relative_to(vault.root):
+                raise OriginalChanged("An original changed or is unsafe. It was preserved.")
+            if item["field"] is None and sha256(_bytes(path)).hexdigest() != item["digest"]:
                 raise OriginalChanged("An original changed or is unsafe. It was preserved.")
         for item in chosen:
             path = Path(item["path"])
             files.ordinary(path)
             if item["field"] is not None:
-                current = _bytes(path)
-                if sha256(current).hexdigest() != item["digest"]:
-                    raise OriginalChanged("Original credential configuration changed before cleanup.")
-                value = json.loads(current)
-                del value[item["field"]]
-                files.atomic_write(path, (json.dumps(value, indent=2) + "\n").encode())
+                identity = item.get("file_identity")
+                files.rewrite_verified_original(path, item["digest"], tuple(identity) if identity is not None else None,
+                                                _LIMIT, lambda data: _without_credential_field(data, item["field"]))
             else:
                 files.remove_verified_original(path, item["digest"], _LIMIT)
-        receipt["originals"] = [o for o in receipt["originals"] if o["path"] not in selected]
-        vault.put(receipt_key, json.dumps(receipt).encode())
+        # A credential receipt remains usable for retries. The live field controls
+        # whether it is listed, so successful replacement needs no receipt write.
+        removed_files = {item["path"] for item in chosen if item["field"] is None}
+        if removed_files:
+            receipt["originals"] = [o for o in receipt["originals"] if o["path"] not in removed_files]
+            vault.put(receipt_key, json.dumps(receipt).encode())
     return len(chosen)

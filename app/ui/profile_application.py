@@ -125,14 +125,23 @@ class ProfileApplication(QObject):
             self._release_legacy()
             if renew:
                 self.manager.renew()
-            action()
+            result = action()
             message = success
             if action == self.manager.use_legacy:
                 self._legacy_selected = True
             elif self.manager.active:
                 self._legacy_selected = False
             if renew:
-                message = ui_text('Import completed and verified. Originals remain outside the profile; review them before choosing cleanup.')
+                from app.vault.migration import CredentialCleanup, CredentialImportResult
+                if isinstance(result, CredentialImportResult):
+                    message = ui_text({
+                        CredentialCleanup.KEPT: 'Credential imported and verified. The plaintext original was kept.',
+                        CredentialCleanup.REMOVED: 'Credential imported and verified. The field was removed from its source.',
+                        CredentialCleanup.FAILED: 'Credential imported and verified. The plaintext field remains in the source. Review retained credential imports to retry.',
+                        CredentialCleanup.UNCONFIRMED: 'Credential imported and verified. Cleanup could not confirm removal of the plaintext field. Review retained credential imports to retry.',
+                    }[result.cleanup])
+                else:
+                    message = ui_text('Import completed and verified. Originals remain outside the profile; review them before choosing cleanup.')
         except Exception as error:
             message = public_error(error)
             if (self.manager.active and self.window is not None
