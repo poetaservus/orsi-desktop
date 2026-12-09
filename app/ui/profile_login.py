@@ -10,6 +10,7 @@ from app.vault.types import ProfileNotFound, RecoveryRequired
 from app.ui.theme_runtime import apply_theme_style, apply_theme_tree, controller_for, theme_color
 
 LOGIN_TINT = "#090c15"
+_LOGIN_BACKDROP_BLUR_RADIUS = 112
 
 _LOGIN_PAGE_STYLE = """
 QWidget#personalProfilePage QLabel#loginProfileSummary {
@@ -60,7 +61,7 @@ class ProfileLoginPanel(QFrame):
         page._theme_focus_border_role = "border"
         apply_theme_style(page, page._theme_style_source + _LOGIN_PAGE_STYLE)
         # Keep the header's buttons and device information outside the blur.
-        self.backdrop_blur = BackdropBlurEffect(parent._content, 12)
+        self.backdrop_blur = BackdropBlurEffect(parent._content, _LOGIN_BACKDROP_BLUR_RADIUS, smooth=True)
         parent._content.setGraphicsEffect(self.backdrop_blur)
         apply_theme_style(self, """
             QFrame#profileLoginPanel { background: transparent; border: none; }
