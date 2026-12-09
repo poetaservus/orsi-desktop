@@ -43,11 +43,14 @@ class ProfileManager:
         self.bootstrap = JsonStore(bootstrap or self.application_root / "state/profile_locator_v1.json")
         from app.vault.profile_cleanup import ProfileCopies
         self.copies = ProfileCopies(self.application_root)
-        self.locator = None
         self.session = None
         self.known_roots = set()
-        self.bootstrap_error = False
         self.profile_deleted = False
+        self._load_locator()
+
+    def _load_locator(self, *, selection_required=False):
+        self.locator = None
+        self.bootstrap_error = selection_required
         try:
             data = self.bootstrap.load()
             if data is not None:
@@ -66,6 +69,7 @@ class ProfileManager:
                     raise ValueError()
                 self.locator = ProfileLocator(root.absolute(), data["mode"], data["encrypted"], data["profile_id"])
                 self.known_roots.add(self.locator.root)
+                self.bootstrap_error = False
         except (OSError, ValueError, TypeError, KeyError):
             # An unreadable selection must never fall back to legacy personal data.
             self.bootstrap_error = True
@@ -116,12 +120,16 @@ class ProfileManager:
         base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
         return base / "O.R.S.I/profiles" / uuid4().hex
 
-    def _remember(self, locator):
+    def _remember(self, locator, *, recoverable=False):
         self.copies.remember(locator.root, locator.profile_id, locator.encrypted, portable=locator.mode == "portable")
         relative = locator.mode == "portable" and locator.root.is_relative_to(self.application_root)
         location = locator.root.relative_to(self.application_root) if relative else locator.root
-        self.bootstrap.save({"version": 1, "location": str(location), "relative": relative,
-            "mode": locator.mode, "encrypted": locator.encrypted, "profile_id": locator.profile_id})
+        value = {"version": 1, "location": str(location), "relative": relative,
+                 "mode": locator.mode, "encrypted": locator.encrypted, "profile_id": locator.profile_id}
+        if recoverable:
+            self.bootstrap.save_recoverable(value, expected=value, previous=self.bootstrap.load(), decode=json.loads)
+        else:
+            self.bootstrap.save(value)
         self.locator, self.bootstrap_error = locator, False
         self.profile_deleted = False
         self.known_roots.add(locator.root)
@@ -229,6 +237,9 @@ class ProfileManager:
                 self._bind_workspace_budget(backend)
             check_cancelled()
             self._remember(ProfileLocator(root, mode, encrypted, identity))
+            if encrypted:
+                self.known_roots.update(self.copies.path(item) for item in self.copies.entries()
+                                        if item["profile_id"] == identity)
             self.session = ProfileSession(backend, protected_roots=self.known_roots)
         except BaseException:
             backend.lock()
@@ -362,6 +373,35 @@ class ProfileManager:
         self.lock()
         self._remember(ProfileLocator(destination, mode, True, self.locator.profile_id))
         return copied.root
+
+    def rotate_keys(self, destination, *, current_password, new_password):
+        self._check_deletion()
+        source = self.vault()
+        from app.vault.crypto import password
+        password(new_password)
+        if current_password == new_password:
+            raise VaultError("Choose a different password for the rotated profile.")
+        destination = Path(os.path.abspath(destination))
+        self._new_location(destination)
+        if destination.exists():
+            raise FileExistsError(destination)
+        source._reauthenticate_password(current_password)
+        self.renew()
+        with self.session.operation(), source._stage_key_rotation(destination, new_password) as staged:
+            # Keep both leases until the single locator switch is acknowledged.
+            self.known_roots.add(staged.root)
+            try:
+                self._remember(ProfileLocator(staged.root, self.locator.mode, True, staged.profile_id), recoverable=True)
+            except BaseException:
+                # The locator may already point at the destination. Never let
+                # the renewed source session admit writers on a failed switch.
+                try:
+                    self.lock()
+                finally:
+                    self._load_locator(selection_required=True)
+                raise
+            self.lock()
+        return destination
 
     def restore(self, source, destination, *, mode, password=None, recovery_key=None):
         self._check_deletion()

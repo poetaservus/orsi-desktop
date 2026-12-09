@@ -39,6 +39,8 @@ In **Settings → Personal profile**, select **Deploy portable node…** and cho
 
 The portable launcher resolves application configuration, models, state and runtime relative to its own checkout. A portable profile uses profiles/ within the installation. Windows-local profiles are stored under the Windows local application data directory. Keep a separate profile for separate work. Close the app before moving the folder. Store a copy of recovery material independently and keep your own backups. [Privacy and deletion](privacy.md).
 
+Vault key rotation retains the previous encrypted profile. Recovery was tested by terminating the O.R.S.I. process before and after the active profile switched. Durability during sudden physical power loss remains unverified.
+
 To start without the app's cloud connectors or general execution, set ORSI_RESTRICTED_LOCAL=1 in the launch environment for that session. Local inference needs the optional model runtime. Exact permissions and operating-system boundaries are described in [security architecture](security-architecture.md).
 
 ## Develop

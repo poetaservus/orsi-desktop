@@ -1,5 +1,6 @@
 """Versioned authenticated envelopes and bounded libsodium object streams."""
 import base64
+from contextlib import closing
 from io import BytesIO
 import json
 import os
@@ -113,6 +114,10 @@ def object_storage_size(size):
 
 def write_object(path, source, key, context, reserve):
     source = BytesIO(source) if isinstance(source, bytes) else source
+    return _write_object(path, lambda: source.read(CHUNK), key, context, reserve)
+
+
+def _write_object(path, read_chunk, key, context, reserve):
     state = sodium.crypto_secretstream_xchacha20poly1305_state()
     header = sodium.crypto_secretstream_xchacha20poly1305_init_push(state, key)
     aad, total = canonical(context), 0
@@ -120,7 +125,7 @@ def write_object(path, source, key, context, reserve):
     with path.open("xb") as output:
         output.write(header)
         while True:
-            data = source.read(CHUNK)
+            data = read_chunk()
             if not isinstance(data, bytes) or len(data) > CHUNK:
                 raise VaultError("Record source must supply bounded byte chunks.")
             if not data:
@@ -142,7 +147,23 @@ def write_object(path, source, key, context, reserve):
 
 
 def read_object(path, key, context, expected_size, *, collect=True, check_cancelled=lambda: None, open_snapshot=None):
-    aad, total, output = canonical(context), 0, BytesIO() if collect else None
+    with closing(_object_chunks(path, key, context, expected_size, check_cancelled, open_snapshot)) as chunks:
+        if collect:
+            with BytesIO() as output:
+                for data in chunks:
+                    output.write(data)
+                return output.getvalue()
+        for _ in chunks:
+            pass
+
+
+def rekey_object(source, destination, old_key, new_key, context, size, *, open_snapshot):
+    with closing(_object_chunks(source, old_key, context, size, lambda: None, open_snapshot)) as chunks:
+        _write_object(destination, lambda: next(chunks, b""), new_key, context, lambda _: None)
+
+
+def _object_chunks(path, key, context, expected_size, check_cancelled, open_snapshot):
+    aad, total = canonical(context), 0
     def exact(source, size):
         data = source.read(size)
         if len(data) != size:
@@ -161,14 +182,10 @@ def read_object(path, key, context, expected_size, *, collect=True, check_cancel
                 if tag == _FINAL:
                     if data or source.read(1) or total != expected_size:
                         raise RecoveryRequired("Invalid encrypted object completion.")
-                    return output.getvalue() if collect else None
+                    return
                 total += len(data)
                 if tag != _MESSAGE or not data or total > MAX_OBJECT or total > expected_size:
                     raise RecoveryRequired("Invalid encrypted object data.")
-                if collect:
-                    output.write(data)
+                yield data
     except (CryptoError, ValueError, TypeError):
         raise RecoveryRequired("Encrypted object authentication failed.") from None
-    finally:
-        if output is not None:
-            output.close()

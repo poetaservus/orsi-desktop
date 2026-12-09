@@ -33,7 +33,7 @@ def test_unlock_cover_precedes_verification_and_history_preparation(qt, tmp_path
     store = ConversationStore(manager.session.storage_path("state/conversation_v1/conversation.json"))
     store.append("user", "Disposable history topic")
     store.new_session(preserve_history=True)
-    recovery = manager.vault().generate_recovery_key()
+    recovery = manager.vault().generate_recovery_key(current_password=PASSWORD)
     manager.lock()
     if attempt == "damaged":
         blob = next((manager.locator.root / "objects").glob("*.bin"))
@@ -248,7 +248,7 @@ def test_login_is_minimal_and_remembers_the_theme_after_lock_and_restart(qt, tmp
 
 def test_more_is_keyboard_accessible_and_recovery_still_unlocks(qt, tmp_path):
     manager = owner(tmp_path)
-    recovery = manager.vault().generate_recovery_key()
+    recovery = manager.vault().generate_recovery_key(current_password=PASSWORD)
     manager.lock()
     controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
     try:

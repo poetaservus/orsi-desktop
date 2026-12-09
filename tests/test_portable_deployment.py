@@ -125,7 +125,7 @@ def test_complete_encrypted_profile_opens_independently_after_relocation(manager
     vault.write_batch([RecordWrite("provider/saved", SECRET)], domain=Domain.CREDENTIAL)
     backup = vault.backup()
     new_password = b"synthetic replacement deployment password"
-    vault.change_password(new_password)
+    vault.change_password(new_password, current_password=PASSWORD)
     before = preserved(manager)
     source_catalog = json.loads(json.dumps(vault._catalog))
     result = deploy_node(manager, destination(manager))

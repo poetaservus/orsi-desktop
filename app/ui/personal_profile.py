@@ -19,7 +19,7 @@ from app.portable.identity import DEPLOYMENT_DISABLED, is_deployed_node
 from app.runtime.cancellation import CancellationSource, TaskCancelled
 from app.vault.credentials import CredentialPolicy
 from app.vault.profiles import public_error
-from app.vault.types import BackupPolicy, VaultError
+from app.vault.types import BackupPolicy, InvalidCredentials, VaultError
 
 
 _STYLE = settings_control_style("QWidget#personalProfilePage", "QDialog#personalProfileDialog") + """
@@ -255,6 +255,7 @@ class StorageInventoryWorker(QThread):
 
 class PersonalProfilePage(QWidget):
     transition_requested = Signal(object)
+    rotation_requested = Signal(object)
     unlock_requested = Signal(object)
     reload_requested = Signal(object)
     login_layout_changed = Signal()
@@ -520,6 +521,7 @@ class PersonalProfilePage(QWidget):
         if self.manager.encrypted:
             self._card(ui_text('Profile password'), ui_text('Changing your password keeps existing profile data. Older backups retain their previous password.'))
             self._buttons(((ui_text('Change password…'), self._change_password),))
+            self._buttons(((ui_text('Rotate vault keys…'), self._rotate_keys),))
             self._card(ui_text('Recovery key'), ui_text('Keep your recovery key somewhere accessible without this profile or its disk.'))
             self._buttons(((ui_text('Generate recovery key…'), self._recovery_key), (ui_text('Disable recovery key'), self._disable_recovery)))
         else:
@@ -641,13 +643,15 @@ class PersonalProfilePage(QWidget):
         if self.manager.bootstrap_error:
             self.summary.setText(ui_text('The saved profile selection could not be read. Select an existing profile to continue.'))
 
-    def _perform(self, action, success="Saved."):
+    def _perform(self, action, success="Saved.", *, password_only=False):
         try:
             action()
             self.status.setText(ui_text(success))
             return True
         except Exception as error:
-            self.status.setText(ui_text(public_error(error)))
+            message = (ui_text('The current profile password is incorrect.')
+                       if password_only and isinstance(error, InvalidCredentials) else ui_text(public_error(error)))
+            self.status.setText(message)
             return False
 
     def _new(self):
@@ -987,10 +991,32 @@ class PersonalProfilePage(QWidget):
             self._refresh_usage()
             self.status.setText(ui_text('Profile quota saved.'))
 
+    def _current_credential_fields(self, layout):
+        layout.addWidget(label(ui_text('Enter your current profile password or recovery key.')))
+        password = secret(ui_text('Current profile password'))
+        recovery = secret(ui_text('Current recovery key'))
+        layout.addWidget(password)
+        layout.addWidget(recovery)
+        return password, recovery
+
+    def _read_current_credentials(self, fields):
+        password, recovery = fields[0].text(), fields[1].text().strip()
+        if bool(password) == bool(recovery):
+            self.status.setText(ui_text('Enter your current profile password or recovery key.'))
+            return None
+        if password:
+            return {"current_password": password.encode()}
+        try:
+            return {"recovery_key": bytes.fromhex(recovery)}
+        except ValueError:
+            self.status.setText(ui_text('Enter a valid recovery key.'))
+            return None
+
     def _change_password(self):
         dialog = profile_dialog(self)
         dialog.setWindowTitle(ui_text('Change profile password'))
         layout = QVBoxLayout(dialog)
+        fields = self._current_credential_fields(layout)
         first, second = secret(ui_text('New profile password')), secret(ui_text('Repeat new password'))
         layout.addWidget(first)
         layout.addWidget(second)
@@ -998,18 +1024,77 @@ class PersonalProfilePage(QWidget):
         layout.addWidget(buttons)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            value = first.text().encode()
-            if value and first.text() == second.text():
-                self._perform(lambda: self.manager.vault().change_password(value), "Password changed. Older backups keep their previous password.")
-            else:
-                self.status.setText(ui_text('Enter matching new passwords.'))
-        first.clear()
-        second.clear()
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        credentials = self._read_current_credentials(fields) if accepted else None
+        value, confirmation = first.text().encode(), second.text().encode()
+        for field in (*fields, first, second):
+            field.clear()
+        if credentials is None:
+            return
+        if not value or value != confirmation:
+            self.status.setText(ui_text('Enter matching new passwords.'))
+            return
+        self._perform(lambda: self.manager.vault().change_password(value, **credentials),
+                      "Password changed. Older backups keep their previous password.")
+
+    def _rotate_keys(self):
+        dialog = profile_dialog(self)
+        dialog.setWindowTitle(ui_text('Rotate vault keys'))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label(ui_text(
+            'Create a profile with new encryption keys in a new directory. The old profile and its backups '
+            'remain accessible with their original credentials. Set up a new recovery key after signing in.')))
+        current = secret(ui_text('Current profile password'))
+        new = secret(ui_text('New profile password'))
+        repeated = secret(ui_text('Repeat new password'))
+        for field in (current, new, repeated):
+            layout.addWidget(field)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(ui_text('Choose destination…'))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        current_password, new_password, confirmation = (field.text().encode() for field in (current, new, repeated))
+        for field in (current, new, repeated):
+            field.clear()
+        if not accepted:
+            return
+        if not current_password or not new_password or new_password != confirmation or new_password == current_password:
+            self.status.setText(ui_text('Enter your current password and a different matching new password.'))
+            return
+        destination = self._destination(ui_text('Rotate vault keys'))
+        if destination:
+            self.rotation_requested.emit(lambda: self.manager.rotate_keys(
+                destination, current_password=current_password, new_password=new_password))
+
+    def _prompt_for_current_password(self, title, explanation):
+        dialog = profile_dialog(self)
+        dialog.setWindowTitle(title)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label(explanation))
+        current = secret(ui_text('Current profile password'))
+        layout.addWidget(current)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(title)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        password = current.text().encode() if accepted else None
+        current.clear()
+        if accepted and not password:
+            self.status.setText(ui_text('Enter your current profile password.'))
+        return password or None
 
     def _recovery_key(self):
+        password = self._prompt_for_current_password(ui_text('Generate recovery key'), ui_text(
+            'Enter your current profile password. If you only have a recovery key, change your password first.'))
+        if password is None:
+            return
+
         def show():
-            key = self.manager.vault().generate_recovery_key()
+            key = self.manager.vault().generate_recovery_key(current_password=password)
             dialog = profile_dialog(self)
             dialog.setWindowTitle(ui_text('Save your recovery key separately'))
             layout = QVBoxLayout(dialog)
@@ -1034,11 +1119,14 @@ class PersonalProfilePage(QWidget):
             layout.addWidget(close)
             dialog.exec()
             value.clear()
-        self._perform(show, "Recovery key created. Keep its copy independently accessible.")
+        self._perform(show, "Recovery key created. Keep its copy independently accessible.", password_only=True)
 
     def _disable_recovery(self):
-        if confirm(self, ui_text('Disable recovery'), ui_text('Disable the current recovery key? Older independent backups may still accept it.')):
-            self._perform(lambda: self.manager.vault().disable_recovery())
+        password = self._prompt_for_current_password(ui_text('Disable recovery'), ui_text(
+            'Enter your current profile password to disable recovery. Older backups may still accept the recovery key.'))
+        if password is not None:
+            self._perform(lambda: self.manager.vault().disable_recovery(current_password=password),
+                          "Recovery key disabled.", password_only=True)
 
     def _destination(self, title):
         title = ui_text(title)

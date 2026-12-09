@@ -214,9 +214,9 @@ def test_create_reopen_domains_and_locked_key_lifetime(vault):
 def test_password_rewrap_recovery_rotation_disable_and_no_asset_rewrite(vault):
     vault.put("outputs/image", MARKER)
     original = hashlib.sha256(blob(vault, "outputs/image").read_bytes()).digest()
-    recovery = vault.generate_recovery_key()
+    recovery = vault.generate_recovery_key(current_password=PASSWORD)
     assert len(recovery) == 32
-    vault.change_password(CHANGED)
+    vault.change_password(CHANGED, current_password=PASSWORD)
     assert hashlib.sha256(blob(vault, "outputs/image").read_bytes()).digest() == original
     vault.lock()
     with pytest.raises(InvalidCredentials):
@@ -227,18 +227,65 @@ def test_password_rewrap_recovery_rotation_disable_and_no_asset_rewrite(vault):
         vault.unlock_with_recovery(b"x" * 32)
     vault.unlock_with_recovery(recovery)
     assert vault.read("outputs/image") == MARKER
-    replacement = vault.generate_recovery_key()
+    replacement = vault.generate_recovery_key(current_password=CHANGED)
     vault.lock()
     with pytest.raises(InvalidCredentials):
         vault.unlock_with_recovery(recovery)
     vault.unlock_with_recovery(replacement)
-    vault.change_password(PASSWORD)
-    vault.disable_recovery()
+    vault.change_password(PASSWORD, recovery_key=replacement)
+    vault.disable_recovery(current_password=PASSWORD)
     vault.lock()
     with pytest.raises(InvalidCredentials):
         vault.unlock_with_recovery(replacement)
     vault.unlock(PASSWORD)
     assert vault.read("outputs/image") == MARKER
+
+
+def test_password_authenticated_recovery_replacement_survives_loss_of_new_key(vault):
+    vault.put("history/item", MARKER)
+    old_recovery = vault.generate_recovery_key(current_password=PASSWORD)
+    vault.lock()
+    vault.unlock(PASSWORD)
+
+    # Model closing the replacement dialog before saving the generated key.
+    vault.generate_recovery_key(current_password=PASSWORD)
+    vault.lock()
+    with pytest.raises(InvalidCredentials):
+        vault.unlock_with_recovery(old_recovery)
+    vault.unlock(PASSWORD)
+    assert vault.read("history/item") == MARKER
+
+
+def test_recovery_only_session_preserves_last_unlock_credential(vault):
+    vault.put("history/item", MARKER)
+    recovery = vault.generate_recovery_key(current_password=PASSWORD)
+    vault.lock()
+    vault.unlock_with_recovery(recovery)
+    header = vault.root / "header.json"
+    original = header.read_bytes()
+
+    with pytest.raises(InvalidCredentials):
+        vault.generate_recovery_key()
+    with pytest.raises(InvalidCredentials):
+        vault.generate_recovery_key(current_password=recovery)
+    with pytest.raises(InvalidCredentials):
+        vault.disable_recovery()
+    with pytest.raises(InvalidCredentials):
+        vault.disable_recovery(current_password=recovery)
+    assert header.read_bytes() == original
+
+    vault.lock()
+    vault.unlock_with_recovery(recovery)
+    assert vault.read("history/item") == MARKER
+    vault.change_password(CHANGED, recovery_key=recovery)
+    vault.lock()
+    vault.unlock_with_recovery(recovery)
+    vault.disable_recovery(current_password=CHANGED)
+    vault.lock()
+    with pytest.raises(InvalidCredentials):
+        vault.unlock_with_recovery(recovery)
+    vault.unlock(CHANGED)
+    assert vault.read("history/item") == MARKER
 
 
 @pytest.mark.parametrize("damage", ("object", "truncated", "missing-final", "appended", "frame-size", "catalog", "header", "kdf", "prototype", "oversize-header"))
@@ -474,7 +521,7 @@ def test_warm_writes_reclaim_only_replaced_objects_and_track_encrypted_usage(vau
             vault.put("history/current", MARKER)
             assert vault.cleanup_pending and replaced.exists()
         vault.put("history/current", b"latest")
-        vault.change_password(CHANGED)
+        vault.change_password(CHANGED, current_password=PASSWORD)
         assert not replaced.exists() and unrelated.exists() and not vault.cleanup_pending
         assert vault.read("history/current") == b"latest"
         cached = vault.usage_bytes()
@@ -507,7 +554,7 @@ def test_quota_disk_space_readonly_failure_and_owned_usage(vault, monkeypatch):
     with monkeypatch.context() as context:
         context.setattr(f, "atomic_write", readonly)
         with pytest.raises(StorageUnavailable):
-            vault.change_password(CHANGED)
+            vault.change_password(CHANGED, current_password=PASSWORD)
     vault.unlock(PASSWORD)
     assert vault.read("history/retained") == MARKER
 
@@ -548,7 +595,7 @@ def test_managed_backup_count_age_and_independent_old_credentials(vault, tmp_pat
     vault.prune_backups(now=1120)
     assert not second.exists() and not third.exists() and independent.exists()
     vault.delete(("connections/key",), domain=Domain.CREDENTIAL)
-    vault.change_password(CHANGED)
+    vault.change_password(CHANGED, current_password=PASSWORD)
     restored = Vault.restore(independent, tmp_path / "restored-old", password=PASSWORD)
     try:
         assert restored.read("connections/key", domain=Domain.CREDENTIAL) == SECRET
@@ -614,7 +661,7 @@ def test_move_after_lock_releases_handles_and_missing_location_is_unavailable(va
 
 def test_restore_with_recovery_and_existing_destination_preserved(vault, tmp_path):
     vault.put("history/item", MARKER)
-    recovery = vault.generate_recovery_key()
+    recovery = vault.generate_recovery_key(current_password=PASSWORD)
     backup = tmp_path / "backup"
     vault.backup(backup)
     destination = tmp_path / "existing"
@@ -625,7 +672,7 @@ def test_restore_with_recovery_and_existing_destination_preserved(vault, tmp_pat
     assert (destination / "original").read_bytes() == MARKER
     restored = Vault.restore(backup, tmp_path / "recovered", recovery_key=recovery)
     try:
-        restored.change_password(CHANGED)
+        restored.change_password(CHANGED, recovery_key=recovery)
         reopen(restored, CHANGED)
         assert restored.read("history/item") == MARKER
     finally:
@@ -672,7 +719,7 @@ def test_actual_process_death_recovers_one_complete_catalog_and_releases_lease(v
 def test_marker_secrets_names_and_recovery_absent_from_persistence_and_logs(vault, caplog):
     vault.put("history/private-name", MARKER)
     vault.put("connections/private-provider", SECRET, domain=Domain.CREDENTIAL)
-    recovery = vault.generate_recovery_key()
+    recovery = vault.generate_recovery_key(current_password=PASSWORD)
     vault.backup()
     values = (PASSWORD, SECRET, MARKER, recovery, b"private-name", b"private-provider")
     vault.lock()  # Scan the exclusive lease byte only after its OS lock closes.

@@ -112,7 +112,7 @@ class ProfileApplication(QObject):
         window._owns_legacy = False
         self._legacy_pending = None
 
-    def transition(self, action, *, renew=False):
+    def transition(self, action, *, renew=False, success=""):
         if self._transitioning or self._shutting_down:
             return
         self._transitioning = True
@@ -126,6 +126,7 @@ class ProfileApplication(QObject):
             if renew:
                 self.manager.renew()
             action()
+            message = success
             if action == self.manager.use_legacy:
                 self._legacy_selected = True
             elif self.manager.active:
@@ -150,9 +151,9 @@ class ProfileApplication(QObject):
             finally:
                 self._transitioning = False
 
-    def _transition_from(self, window, action, *, renew=False):
+    def _transition_from(self, window, action, *, renew=False, success=""):
         if window is self.window and not getattr(window, "_closing", False):
-            self.transition(action, renew=renew)
+            self.transition(action, renew=renew, success=success)
 
     def _unlock_from(self, window, action):
         if (window is not self.window or self._transitioning or self._shutting_down
@@ -314,6 +315,8 @@ class ProfileApplication(QObject):
                                    setup_required=setup_required, location_error=location_error)
         self.window.personal_profile_page = page
         page.transition_requested.connect(lambda action, window=self.window: self._transition_from(window, action))
+        page.rotation_requested.connect(lambda action, window=self.window: self._transition_from(
+            window, action, success=ui_text('Vault keys rotated. Sign in with your new password.')))
         page.unlock_requested.connect(lambda action, window=self.window: self._unlock_from(window, action))
         page.reload_requested.connect(lambda action, window=self.window: self._transition_from(window, action, renew=True))
         if locked:

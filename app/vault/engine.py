@@ -87,13 +87,7 @@ class Vault:
             (vault.root / "objects").mkdir()
             (vault.root / "backups").mkdir()
             vault._lease = f.Lease(vault.root)
-            vault._keys = bytearray(random(64))
-            vault._header = {"format": c.FORMAT, "version": c.VERSION, "profile_id": str(uuid4()),
-                "cipher": "xchacha20poly1305-secretstream", "password": {}, "recovery": None}
-            spec = c.kdf_spec(cost)
-            vault._header["password"] = {"kdf": spec, "wrapped_keys": c.b64(c.seal(
-                bytes(vault._keys), c.derive(password, spec), vault._wrapper_context("password", spec)))}
-            vault._authenticate_header(vault._header)
+            vault._initialize_header(str(uuid4()), password, cost)
             vault._catalog = {"schema_version": 1, "revision": 0, "quota_bytes": quota_bytes,
                 "personal": {}, "credential": {}, "backups": [], "backup_policy": {"max_count": 3, "max_age_seconds": 30 * 86400}}
             vault.state = State.UNLOCKED
@@ -132,6 +126,15 @@ class Vault:
     def _key(self, domain=Domain.PERSONAL):
         offset = 32 if domain == Domain.CREDENTIAL else 0
         return bytes(self._keys[offset:offset + 32])
+
+    def _initialize_header(self, profile_id, password, cost):
+        self._keys = bytearray(random(64))
+        self._header = {"format": c.FORMAT, "version": c.VERSION, "profile_id": profile_id,
+                        "cipher": "xchacha20poly1305-secretstream", "password": {}, "recovery": None}
+        spec = c.kdf_spec(cost)
+        self._header["password"] = {"kdf": spec, "wrapped_keys": c.b64(c.seal(
+            bytes(self._keys), c.derive(password, spec), self._wrapper_context("password", spec)))}
+        self._authenticate_header(self._header)
 
     def _authenticate_header(self, header):
         header.pop("auth", None)
@@ -182,35 +185,8 @@ class Vault:
                 # a lease file there. Re-read under the lease before trusting it.
                 self._validate_header(c.parse(f.read_bytes(self.root / "header.json", _MAX_HEADER)))
                 self._lease = f.Lease(self.root)
-                header = c.parse(f.read_bytes(self.root / "header.json", _MAX_HEADER))
-                self._validate_header(header)
-                self._header = header
-                role = "password" if password is not None else "recovery"
-                slot = header[role]
-                if slot is None:
-                    raise InvalidCredentials("Recovery is not enabled for this vault.")
-                spec = slot["kdf"] if role == "password" else None
-                key = c.derive(password, spec) if role == "password" else recovery_key
-                try:
-                    keys = c.unseal(c.unb64(slot["wrapped_keys"], 104), key, self._wrapper_context(role, spec))
-                except RecoveryRequired:
-                    raise InvalidCredentials("Password, recovery key or wrapper authentication failed.") from None
-                self._keys = bytearray(keys)
-                metadata = {k: v for k, v in header.items() if k != "auth"}
-                if c.unseal(c.unb64(header["auth"], 40), self._key(), {"role": "header", "header": metadata}) != b"":
-                    raise RecoveryRequired("Invalid authenticated vault header.")
-                check_cancelled()
-                # Presentation can begin while the vault still rejects record access.
-                if on_authenticated is not None:
-                    on_authenticated()
-                raw = f.read_bytes(self.root / "state.bin", c.MAX_CATALOG + 40)
-                self._catalog = self._decode_catalog(raw, indexed=True)
-                self._catalog_fingerprint = sha256(raw).digest()
-                self._verify_objects(self.root, self._catalog, check_cancelled=check_cancelled,
-                                     parallel=os.name == "nt")
-                self._cleanup(check_cancelled=check_cancelled)
-                check_cancelled()
-                self.state = State.UNLOCKED
+                self._open_leased(password=password, recovery_key=recovery_key,
+                                  on_authenticated=on_authenticated, check_cancelled=check_cancelled)
             except (OSError, StorageUnavailable):
                 self._close(State.UNAVAILABLE)
                 raise StorageUnavailable("Vault storage is unavailable or unreadable.") from None
@@ -220,6 +196,48 @@ class Vault:
             except BaseException:
                 self.lock()
                 raise
+
+    def _unwrap_keys(self, *, password, recovery_key):
+        if (password is None) == (recovery_key is None):
+            raise InvalidCredentials("Enter your current profile password or recovery key.")
+        if recovery_key is not None and (not isinstance(recovery_key, bytes) or len(recovery_key) != 32):
+            raise InvalidCredentials("Invalid recovery key.")
+        role = "password" if password is not None else "recovery"
+        slot = self._header[role]
+        if slot is None:
+            raise InvalidCredentials("Recovery is not enabled for this vault.")
+        spec = slot["kdf"] if password is not None else None
+        key = c.derive(password, spec) if password is not None else recovery_key
+        try:
+            return c.unseal(c.unb64(slot["wrapped_keys"], 104), key, self._wrapper_context(role, spec))
+        except RecoveryRequired:
+            raise InvalidCredentials("Password, recovery key or wrapper authentication failed.") from None
+
+    def _open_leased(self, *, password=None, recovery_key=None, on_authenticated=None, check_cancelled=lambda: None):
+        """Authenticate and verify on-disk state without changing the existing lease."""
+        if self._lease is None:
+            raise VaultLocked("An exclusive vault lease is required.")
+        header = c.parse(f.read_bytes(self.root / "header.json", _MAX_HEADER))
+        self._validate_header(header)
+        self._header = header
+        keys = self._unwrap_keys(password=password, recovery_key=recovery_key)
+        if self._keys is not None:
+            self._keys[:] = b"\0" * len(self._keys)
+        self._keys = bytearray(keys)
+        metadata = {k: v for k, v in header.items() if k != "auth"}
+        if c.unseal(c.unb64(header["auth"], 40), self._key(), {"role": "header", "header": metadata}) != b"":
+            raise RecoveryRequired("Invalid authenticated vault header.")
+        check_cancelled()
+        # Presentation can begin while the vault still rejects record access.
+        if on_authenticated is not None:
+            on_authenticated()
+        raw = f.read_bytes(self.root / "state.bin", c.MAX_CATALOG + 40)
+        self._catalog = self._decode_catalog(raw, indexed=True)
+        self._catalog_fingerprint = sha256(raw).digest()
+        self._verify_objects(self.root, self._catalog, check_cancelled=check_cancelled, parallel=os.name == "nt")
+        self._cleanup(check_cancelled=check_cancelled)
+        check_cancelled()
+        self.state = State.UNLOCKED
 
     def _close(self, state):
         if self._keys is not None:
@@ -843,9 +861,11 @@ class Vault:
         self._replace_metadata("header.json", data)
         self._header = header
 
-    def change_password(self, new_password, *, cost=None):
+    def change_password(self, new_password, *, current_password=None, recovery_key=None, cost=None):
+        """Install a user-supplied password while retaining any recovery credential."""
         c.password(new_password)
         with self._operation():
+            self._reauthenticate(current_password, recovery_key=recovery_key)
             old = self._header["password"]["kdf"]
             cost = KdfCost(old["operations"], old["memory_bytes"]) if cost is None else cost
             if not isinstance(cost, KdfCost):
@@ -855,19 +875,115 @@ class Vault:
                 bytes(self._keys), c.derive(new_password, spec), self._wrapper_context("password", spec)))}
             self._write_header(header)
 
-    def generate_recovery_key(self):
-        """Explicit operation: return a new 32-byte secret once; retain only its wrapper."""
+    def generate_recovery_key(self, *, current_password=None):
+        """Replace recovery only after verifying the password that will remain usable."""
         with self._operation():
+            self._reauthenticate_password(current_password)
             key, header = random(32), deepcopy(self._header)
             header["recovery"] = {"wrapped_keys": c.b64(c.seal(bytes(self._keys), key, self._wrapper_context("recovery")))}
             self._write_header(header)
             return key
 
-    def disable_recovery(self):
+    def disable_recovery(self, *, current_password=None):
         with self._operation():
+            self._reauthenticate_password(current_password)
             header = deepcopy(self._header)
             header["recovery"] = None
             self._write_header(header)
+
+    def _reauthenticate_password(self, password):
+        if not password:
+            raise InvalidCredentials("Enter your current profile password.")
+        self._reauthenticate(password)
+
+    def _reauthenticate(self, password, *, recovery_key=None):
+        with self._operation():
+            keys = self._unwrap_keys(password=password, recovery_key=recovery_key)
+            if not hmac.compare_digest(keys, self._keys):
+                raise InvalidCredentials("Could not verify the current profile credentials.")
+
+    def _owns_rotation_directory(self, identity):
+        info = self.root.lstat()
+        return info.st_ino != 0 and (info.st_dev, info.st_ino) == identity and self.root.resolve() == self.root
+
+    def _discard_failed_rotation(self, identity):
+        discard = False
+        try:
+            if self._lease is not None and self._owns_rotation_directory(identity):
+                header = self.root / "header.json"
+                f.ordinary(header)
+                # Withdraw the header while exclusive so competing opens cannot
+                # admit the vault once Windows releases the directory handles.
+                header.unlink(missing_ok=True)
+                discard = True
+        except (OSError, VaultError):
+            pass
+        finally:
+            self.lock()
+        if discard:
+            try:
+                if self._owns_rotation_directory(identity):
+                    f.remove_owned_snapshot(self.root, self.root.parent)
+            except (OSError, VaultError):
+                # Preserve files when ownership or safe removal cannot be verified.
+                pass
+
+    @contextmanager
+    def _stage_key_rotation(self, destination, password):
+        """Create and reopen a new generation while holding the source lease."""
+        with self._mutex:
+            self._require()
+            staged = Vault(destination)
+            if staged.root.is_relative_to(self.root) or self.root.is_relative_to(staged.root):
+                raise VaultError("Key rotation needs an independent profile directory.")
+            f.ordinary(staged.root)
+            source_objects = self.root / "objects"
+            target_objects = staged.root / "objects"
+            catalog = deepcopy(self._catalog)
+            # Existing snapshots remain available under the previous profile directory.
+            catalog["backups"] = []
+            spec = self._header["password"]["kdf"]
+            cost = KdfCost(spec["operations"], spec["memory_bytes"])
+            owned_directory = None
+            try:
+                staged._initialize_header(self.profile_id, password, cost)
+                header = c.canonical(staged._header)
+                state = staged._encode_catalog(catalog)
+                records = [(domain, entry) for domain in Domain for entry in catalog[domain.value].values()]
+                with f.pinned_objects(source_objects) as open_snapshot:
+                    required = len(header) + len(state)
+                    for _, entry in records:
+                        source = source_objects / (entry["object_id"] + ".bin")
+                        f.ordinary(source)
+                        required += source.stat().st_size
+                    if shutil.disk_usage(staged.root.parent).free < required + _RESERVE:
+                        raise StorageUnavailable("Insufficient disk space for a complete key rotation.")
+                    staged.root.mkdir()
+                    info = staged.root.lstat()
+                    owned_directory = info.st_dev, info.st_ino
+                    target_objects.mkdir()
+                    (staged.root / "backups").mkdir()
+                    staged._lease = f.Lease(staged.root)
+                    for domain, entry in records:
+                        object_id = entry["object_id"]
+                        name = object_id + ".bin"
+                        c.rekey_object(source_objects / name, target_objects / name, self._key(domain),
+                                       staged._key(domain), self._blob_context(object_id, domain),
+                                       entry["size"], open_snapshot=open_snapshot)
+                f.sync_directory(target_objects)
+                f.atomic_write(staged.root / "state.bin", state)
+                f.atomic_write(staged.root / "header.json", header)
+                f.sync_directory(staged.root.parent)
+                staged._open_leased(password=password)
+                if staged._catalog != catalog:
+                    raise RecoveryRequired("The rotated vault's record inventory could not be verified.")
+            except BaseException:
+                staged._discard_failed_rotation(owned_directory)
+                raise
+            try:
+                yield staged
+            finally:
+                staged.lock()
 
     def _cleanup(self, *, check_cancelled=lambda: None):
         self._usage_cache = None

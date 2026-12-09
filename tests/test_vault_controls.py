@@ -149,15 +149,15 @@ def test_quota_password_recovery_backup_restore_relocation_controls(manager, tmp
     with pytest.raises(QuotaExceeded):
         vault.set_quota(4096 if vault.usage_bytes() > 4096 else 1)
     vault.set_quota(2 * 1024**3)
-    recovery = vault.generate_recovery_key()
-    vault.change_password(b"new synthetic password")
+    recovery = vault.generate_recovery_key(current_password=PASSWORD)
+    vault.change_password(b"new synthetic password", current_password=PASSWORD)
     backup = vault.backup(tmp_path / "independent-backup")
     source = vault.root
     manager.relocate(tmp_path / "relocated", mode="portable")
     assert source.exists() and backup.exists() and not manager.active
     manager.unlock(recovery_key=recovery)
     assert manager.vault().read("documents/synthetic.txt") == MARKER.encode()
-    manager.vault().disable_recovery()
+    manager.vault().disable_recovery(current_password=b"new synthetic password")
     manager.restore(backup, tmp_path / "restored", mode="local", recovery_key=recovery)
     assert manager.active and manager.vault().read("documents/synthetic.txt") == MARKER.encode()
     assert source.exists() and backup.exists()
@@ -588,6 +588,42 @@ def modal_action(qt, action, edit):
     assert not failures, failures
 
 
+def test_recovery_settings_require_profile_password(qt, manager):
+    from PySide6.QtWidgets import QLineEdit
+    from app.ui.profile_application import ProfileApplication
+
+    recovery = manager.vault().generate_recovery_key(current_password=PASSWORD)
+    manager.lock()
+    manager.unlock(recovery_key=recovery)
+    controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
+    try:
+        controller.start()
+        page = controller.window.personal_profile_page
+        header = manager.locator.root / "header.json"
+        original = header.read_bytes()
+
+        def enter(dialog, value):
+            field, = dialog.findChildren(QLineEdit)
+            assert field.accessibleName() == "Current profile password"
+            assert field.echoMode() == QLineEdit.EchoMode.Password
+            field.setText(value)
+            dialog.accept()
+
+        for action in (page._recovery_key, page._disable_recovery):
+            modal_action(qt, action, lambda dialog: enter(dialog, recovery.hex()))
+            assert page.status.text() == "The current profile password is incorrect."
+            assert header.read_bytes() == original
+
+        modal_action(qt, page._disable_recovery, lambda dialog: enter(dialog, PASSWORD.decode()))
+        assert page.status.text() == "Recovery key disabled."
+        manager.lock()
+        with pytest.raises(InvalidCredentials):
+            manager.unlock(recovery_key=recovery)
+        manager.unlock(PASSWORD)
+    finally:
+        controller.shutdown()
+
+
 def test_password_recovery_backup_restore_and_relocate_through_controls(qt, manager, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QFileDialog, QLineEdit
     from app.ui.profile_application import ProfileApplication
@@ -598,6 +634,7 @@ def test_password_recovery_backup_restore_and_relocate_through_controls(qt, mana
         page = controller.window.personal_profile_page
         def change(dialog):
             fields = {w.accessibleName(): w for w in dialog.findChildren(QLineEdit)}
+            fields["Current profile password"].setText(PASSWORD.decode())
             fields["New profile password"].setText("replacement synthetic password")
             fields["Repeat new password"].setText("replacement synthetic password")
             dialog.accept()
@@ -606,12 +643,21 @@ def test_password_recovery_backup_restore_and_relocate_through_controls(qt, mana
         exported_key = tmp_path / "independent-recovery.txt"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(exported_key), ""))
         captured = []
-        def recovery(dialog):
-            field = next(w for w in dialog.findChildren(QLineEdit) if w.accessibleName() == "Recovery key")
-            captured.append(bytes.fromhex(field.text()))
-            next(b for b in dialog.findChildren(QPushButton) if b.text().startswith("Export recovery")).click()
+        def capture_recovery():
+            dialog = qt.activeModalWidget()
+            fields = dialog.findChildren(QLineEdit)
+            if fields and fields[0].accessibleName() == "Recovery key":
+                captured.append(bytes.fromhex(fields[0].text()))
+                next(b for b in dialog.findChildren(QPushButton) if b.text().startswith("Export recovery")).click()
             dialog.reject()
-        modal_action(qt, page._recovery_key, recovery)
+
+        def authorize_recovery(dialog):
+            field = next(w for w in dialog.findChildren(QLineEdit) if w.accessibleName() == "Current profile password")
+            field.setText("replacement synthetic password")
+            QTimer.singleShot(0, capture_recovery)
+            dialog.accept()
+
+        modal_action(qt, page._recovery_key, authorize_recovery)
         assert bytes.fromhex(exported_key.read_text()) == captured[0]
         backup = tmp_path / "control-backup"
         monkeypatch.setattr(page, "_destination", lambda title: backup)
@@ -639,6 +685,39 @@ def test_password_recovery_backup_restore_and_relocate_through_controls(qt, mana
         controller.window.personal_profile_page._unlock()
         wait_for_unlock(controller)
         assert manager.active
+    finally:
+        controller.shutdown()
+
+
+def test_rotate_keys_through_security_settings(qt, manager, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QLineEdit
+    from app.ui.profile_application import ProfileApplication
+
+    replacement = "synthetic rotation replacement"
+    destination = tmp_path / "rotated"
+    manager.vault().put("documents/item", MARKER.encode())
+    controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
+    try:
+        controller.start()
+        page = controller.window.personal_profile_page
+        monkeypatch.setattr(page, "_destination", lambda _: destination)
+        button = next(item for item in page.findChildren(QPushButton) if item.text().startswith("Rotate vault keys"))
+
+        def reauthenticate(dialog):
+            fields = {field.accessibleName(): field for field in dialog.findChildren(QLineEdit)}
+            fields["Current profile password"].setText(PASSWORD.decode())
+            fields["New profile password"].setText(replacement)
+            fields["Repeat new password"].setText(replacement)
+            dialog.accept()
+
+        modal_action(qt, button.click, reauthenticate)
+        assert manager.locator.root == destination and not manager.active
+        locked = controller.window.personal_profile_page
+        assert "Vault keys rotated" in locked.status.text()
+        locked.password.setText(replacement)
+        locked._unlock()
+        wait_for_unlock(controller)
+        assert manager.vault().read("documents/item") == MARKER.encode()
     finally:
         controller.shutdown()
         controller.window.close()
