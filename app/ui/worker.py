@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from threading import Event
+from threading import Event, Lock
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
@@ -161,6 +161,9 @@ class ConversationWorker(QObject):
         self.task_id = uuid4().hex
         self.run_id = uuid4().hex
         self.attention = None
+        self.status = None
+        self._start_lock = Lock()
+        self._started = False
         self._narrative_enabled = narrative_enabled
 
     def _report_progress(self, phase):
@@ -192,6 +195,13 @@ class ConversationWorker(QObject):
 
     @Slot()
     def run(self) -> None:
+        # A queued worker owns exactly one submission, even if started twice.
+        with self._start_lock:
+            if self._started:
+                return
+            self._started = True
+        invoked = False
+        error = False
         try:
             if self.resume_session_id is not None:
                 if self.resume_session_id != self.service.store.session_id:
@@ -222,6 +232,7 @@ class ConversationWorker(QObject):
                 if self.voice_task_id is not None:
                     kwargs["live_delegated"] = True
             with bind_recipient(self._recipient):
+                invoked = True
                 response = (self.service.resume_pending_task(self.activity.emit, **kwargs) if self.resume_task else
                             self.service.run(self.message, self.activity.emit, **kwargs))
             if isinstance(response, str) and getattr(response, "completion", None) is not None:
@@ -230,23 +241,15 @@ class ConversationWorker(QObject):
                                                   history=response.completion_history)
             if response is None or not str(response).strip():
                 raise RuntimeError("O.R.S.I finished processing, but returned an empty response.")
-            self._restore_unadmitted()
-            self._report_history_cursor()
-            self.attention = attention_event(response, status=getattr(self.service, "turn_status", None))
-            self.finished.emit(response)
         except (IncompleteResponseError, AgentStoppedError) as exc:
-            self._restore_unadmitted()
-            self._report_history_cursor()
-            self.attention = attention_event(exc, error=True, status=getattr(exc, "status", None))
+            error = True
             from app.conversation.interactive import present_interactive
             stopped = CompletionText(exc.partial_text or str(exc), exc.completion,
                 exc.completion_history, status_message=str(exc) if exc.partial_text else None)
             stopped = present_interactive(stopped, requested=getattr(self.service, "_irui_requested", False), completed=False)
-            self.failed.emit(present_questions(stopped, allow_forms=False))
+            response = present_questions(stopped, allow_forms=False)
         except Exception as exc:
-            self._restore_unadmitted()
-            self._report_history_cursor()
-            self.attention = "error"
+            error = True
             log.exception("A conversation turn failed in the UI worker.")
             from app.vault.types import VaultError
             from app.vault.profiles import public_error
@@ -254,7 +257,14 @@ class ConversationWorker(QObject):
             completion = getattr(exc, "completion", None)
             if isinstance(completion, CompletionMetadata) and completion.request_phase == "image_generation":
                 message = CompletionText(message, completion, getattr(exc, "completion_history", None))
-            self.failed.emit(message)
+            response = message
+        if invoked:
+            self.status = getattr(self.service, "turn_status", None)
+        self.attention = attention_event(response, status=self.status, error=error)
+        self._restore_unadmitted()
+        self._report_history_cursor()
+        signal = self.failed if error else self.finished
+        signal.emit(response)
 
 
 class ModelSwitchWorker(QObject):

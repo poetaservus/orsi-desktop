@@ -402,7 +402,7 @@ def test_final_text_save_failure_is_redacted_and_preserves_completed_outcome(mon
     store = ConversationStore(tmp_path / "conversation.json")
     service = ConversationService(engine, store)
     monkeypatch.setattr(store, "finish_turn", Mock(side_effect=OSError("opaque-private-evidence")))
-    with pytest.raises(TurnHistoryError, match="task completed") as failure:
+    with pytest.raises(TurnHistoryError, match="conversation history could not be saved") as failure:
         service.run("hello")
     assert "opaque-private" not in str(failure.value)
     assert service._turn_result.status == AgentRunStatus.COMPLETED

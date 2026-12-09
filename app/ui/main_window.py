@@ -2877,7 +2877,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _stream_preview(self, text: str) -> None:
-        if self._stale_worker_callback():
+        if self._stale_worker_callback() or self._progress is not None and self._progress.closed:
             return
         if not getattr(self, "_closing", False) and getattr(self, "_preview_active", False):
             self.chat.set_stream_preview(text)
@@ -2933,7 +2933,11 @@ class MainWindow(QMainWindow):
         image_ready = False
         visible = getattr(getattr(self.service, "store", None), "visible_messages", None)
         if not error and callable(visible):
-            saved = visible()
+            try:
+                saved = visible()
+            except Exception:
+                log.exception("The saved message could not be linked to the reply view.")
+                saved = ()
             if saved and saved[-1].role == "assistant" and saved[-1].content == str(text):
                 message_key = (saved[-1].timestamp, saved[-1].turn_id)
                 image_ready = bool(images and getattr(saved[-1], "generated_images", ()) == images)
@@ -2959,7 +2963,7 @@ class MainWindow(QMainWindow):
             )
         if voice_task_id is not None:
             from app.agent.contracts import AgentRunStatus
-            status = self.service.turn_status
+            status = self.worker.status
             if status is None and self.worker.voice_cancellation.token.is_cancelled:
                 status = AgentRunStatus.CANCELLED
             self._live_voice.settle(voice_task_id, status, question_chat_text(text), error=error,

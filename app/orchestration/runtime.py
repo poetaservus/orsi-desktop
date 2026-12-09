@@ -34,8 +34,7 @@ from app.runtime.cancellation import CancellationSource, CancellationToken, Link
 from app.orchestration.store import RunStore, RunStateUnavailable, command_identity
 from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
 from app.orchestration.inspection import INSPECTION_REPAIR_GUIDANCE, needs_inspection_repair
-from app.orchestration.completion_claims import (unsupported_claims, claim_feedback, completion_handover,
-    handover_files, handover_limits, recorded_results_summary)
+from app.orchestration.completion_claims import unsupported_claims, completion_handover, recorded_results_summary
 from app.orchestration.deliverables import requested_deliverables, unfulfilled_deliverables
 from app.orchestration.task_outcome import unresolved_denied_reversal
 from app.inference.openai_replay import REPLAY_KEY
@@ -55,7 +54,6 @@ GUIDANCE = """Carry out the user's task using the available tools. Inspect the s
 
 
 MAX_OUTPUT_REPAIRS = 2
-COMPLETION_CORRECTION_TIMEOUT = 30.0
 PARALLEL_READ_CAPABILITIES = frozenset({
     "filesystem.stat", "filesystem.find", "filesystem.list",
     "filesystem.read_text", "filesystem.search",
@@ -180,7 +178,7 @@ class AgentRuntime(ToolHost):
                 continuation_guard=continuation_guard, capability_names=capability_names, activity_observer=activity_observer,
                 commentary_observer=commentary_observer, continuation=continuation, context_observer=context_observer,
                 goal_request=goal_request, retain_settled_evidence=retain_settled_evidence)
-            store.finish(result)
+            result = store.finish(result)
             self._cached_results[identity] = result
             if len(self._cached_results)>32:
                 self._cached_results.pop(next(iter(self._cached_results)))
@@ -196,16 +194,22 @@ class AgentRuntime(ToolHost):
             self.last_host_failure = {"reason": "run_persistence"}
             return self._unavailable("The task state could not be saved safely. Existing results were preserved; no operation was replayed.")
         finally:
-            if store is not None:
-                store.close()
-            from app.capabilities.project_verification import ProjectInspectCapability
             try:
+                if store is not None:
+                    store.close()
+            except Exception:
+                log.exception("The run receipt lease could not be released normally.")
+            try:
+                from app.capabilities.project_verification import ProjectInspectCapability
                 inspector = self.registry.resolve("project.inspect")
+                if isinstance(inspector, ProjectInspectCapability):
+                    inspector.clear_images()
             except LookupError:
-                inspector = None
-            if isinstance(inspector, ProjectInspectCapability):
-                inspector.clear_images()
-            self._run_gate.release()
+                pass
+            except Exception:
+                log.exception("Temporary inspection images could not be cleared.")
+            finally:
+                self._run_gate.release()
 
     def _execute(self, messages, *, store, session_id, turn_id, portable_root, allowed_read_roots,
                  host_access_policy, cancellation, settled_observer, settled_batch_observer, response_observer,
@@ -224,7 +228,6 @@ class AgentRuntime(ToolHost):
         settled, completions = [], []
         delivered_visuals, pending_visuals = [], []
         inspection_repair_pending = inspection_followup_used = False
-        claim_followup_used = False
         delivery_feedback_remaining = None
         completion = CompletionMetadata()
         definitions = tuple(d for d in self.registry.model_definitions()
@@ -318,7 +321,6 @@ class AgentRuntime(ToolHost):
             context_retry_used = p.get("context_retry_used", False)
             bounded_level = p["bounded_level"]
             inspection_repair_pending, inspection_followup_used = p["inspection_repair_pending"], p["inspection_followup_used"]
-            claim_followup_used = p["claim_followup_used"]
             delivery_feedback_remaining = p.get("delivery_feedback_remaining")
             delivered_visuals, pending_visuals = list(p["delivered_visuals"]), list(p["pending_visuals"])
             summary_requests, projections = p["summary_requests"], p["projections"]
@@ -378,7 +380,6 @@ class AgentRuntime(ToolHost):
                 compaction_failures=compaction_failures,
                 bounded_level=bounded_level,
                 inspection_repair_pending=inspection_repair_pending, inspection_followup_used=inspection_followup_used,
-                claim_followup_used=claim_followup_used,
                 delivery_feedback_remaining=delivery_feedback_remaining,
                 delivered_visuals=delivered_visuals, pending_visuals=pending_visuals,
                 summary_requests=summary_requests + (compactor.requests if compactor else 0), projections=projections,
@@ -471,58 +472,6 @@ class AgentRuntime(ToolHost):
             limit = "image-input size" if reason == "image" else "conversation-size"
             return result(AgentRunStatus.TRANSCRIPT_LIMIT,
                 f"The task reached its {limit} limit. Settled changes are preserved." + detail)
-
-        def correct_completion(response, missing, evidence, *, text_fallback):
-            nonlocal requests, claim_followup_used
-            if claim_followup_used or any(limit is not None and requests >= limit
-                    for limit in (self.effective_max_model_requests, self.effective_max_steps)):
-                return None
-            claim_followup_used = True
-            proposal = {"role": "assistant", "content": response.assistant_text}
-            if response.openai_response is not None:
-                proposal[REPLAY_KEY] = response.openai_response.model_dump(mode="json")
-            messages = [*transcript, proposal, claim_feedback(missing, evidence)]
-            if transcript_limit_reason(messages):
-                return None
-            messages = tool_paths.messages(messages) if tool_paths is not None else messages
-            try:
-                reserve = capability_schema_reserve(definitions, inference=self.model)
-                if text_fallback:
-                    if has_attachments(messages) or has_image_inputs(messages):
-                        return None
-                    messages = constrained_fallback_messages(messages, definitions)
-                    reserve = 0
-                    if json_size(messages) > self.limits.max_transcript_bytes:
-                        return None
-                if (compactor is not None or text_fallback) and not calculate_context_budget(
-                        self.model, messages, reserved_tokens=reserve).fits:
-                    return None
-            except (AttachmentError, TypeError, ValueError):
-                return None
-            stopped = check()
-            if stopped is not None:
-                return None
-            report_activity(activity_observer, "Correcting the completion handover…")
-            store.requested()
-            requests += 1
-            timeout = min(COMPLETION_CORRECTION_TIMEOUT, max(0.001, self._remaining(started)))
-            try:
-                if text_fallback:
-                    revised = self._decision.fallback(messages, timeout_seconds=timeout, cancellation=token)
-                    if not revised.completion.incomplete:
-                        revised = self._decode_text_fallback(revised, definitions)
-                else:
-                    revised = self._decision.decide(messages, definitions, timeout_seconds=timeout, cancellation=token)
-            except ProviderTurnFailure as error:
-                if error.completion is not None:
-                    completions.append(error.completion)
-                return None
-            completions.append(revised.completion)
-            # A correction cannot authorize operations or publish interrupted text.
-            if (self._decision.poisoned or revised.completion.incomplete or revised.kind != ModelResponseKind.ASSISTANT_TEXT
-                    or not revised.assistant_text.strip()):
-                return None
-            return revised
 
         try:
             if not definitions:
@@ -908,30 +857,13 @@ class AgentRuntime(ToolHost):
                             "receipts to verify the requested outputs, or report any concrete blocker."}))
                         report_activity(activity_observer, "Checking the requested output files…")
                         continue
-                    missing = unsupported_claims(response.assistant_text, evidence, request_text=current_request)
                     answer = response.assistant_text
+                    missing = unsupported_claims(answer, evidence, request_text=current_request)
                     if missing:
-                        revised = correct_completion(response, missing, evidence, text_fallback=text_fallback)
-                        stopped = check()
-                        if stopped is not None and stopped.status != AgentRunStatus.TIMED_OUT:
-                            return stopped
-                        remaining = (unsupported_claims(revised.assistant_text, evidence, request_text=current_request)
-                                     if revised is not None else missing)
-                        if stopped is None and not remaining:
-                            answer = revised.assistant_text
-                            details = handover_files(evidence, delivery_requirements, answer=answer)
-                            limits = handover_limits(missing, evidence, answer=answer)
-                            answer = "\n\n".join(section for section in (answer, details, limits) if section)
-                        if stopped is not None or remaining or len(answer) > 1_000_000:
-                            missing = tuple(dict.fromkeys((*missing, *remaining)))
-                            return result(stopped.status if stopped is not None else AgentRunStatus.INCOMPLETE,
-                                stopped.message if stopped is not None else
-                                "The recorded tool results could not verify " + " and ".join(missing) + ".",
-                                partial_text=completion_handover(missing, evidence, delivery_requirements),
-                                unverified_claims=tuple(label.replace(" ", "_") for label in missing))
-                        completion = revised.completion
-                        response = revised
-                        message_id = "response-" + uuid4().hex
+                        return result(AgentRunStatus.INCOMPLETE,
+                            "The recorded tool results could not verify " + " and ".join(missing) + ".",
+                            partial_text=completion_handover(missing, evidence, delivery_requirements),
+                            unverified_claims=tuple(label.replace(" ", "_") for label in missing))
                     if unresolved_denied_reversal(evidence):
                         return result(AgentRunStatus.INCOMPLETE, "Approval to restore the prior file revision was denied.",
                             partial_text=answer, fulfillment="unfinished")
@@ -939,6 +871,9 @@ class AgentRuntime(ToolHost):
                     if delivery_requirements and not unfulfilled_deliverables(
                             delivery_requirements, evidence, require_publication=True):
                         fulfillment = "verified_delivery"
+                    stopped = check()
+                    if stopped is not None:
+                        return stopped
                     if response_observer is not None and response.openai_response is not None:
                         response_observer(message_id, response.openai_response)
                     return result(AgentRunStatus.COMPLETED, text=answer, fulfillment=fulfillment)

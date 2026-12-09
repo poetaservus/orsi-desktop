@@ -80,7 +80,7 @@ def test_source_changes_require_a_new_inspection_but_denial_does_not():
 
 @pytest.mark.parametrize("final", ["Updated the dark-mode grid. Browser check completed.",
     "Updated the dark-mode grid. Tests passed."])
-def test_t3_correction_uses_realistic_inspection_contract_and_reports_actual_rejection(inspector, monkeypatch, final):
+def test_t3_accepts_only_claims_supported_by_realistic_inspection_receipts(inspector, monkeypatch, final):
     runtime, model, tool, args, _, approvals, executions, _, app, project = inspector()
     original = tool.execute
     def production_shape(arguments, context):
@@ -91,30 +91,30 @@ def test_t3_correction_uses_realistic_inspection_contract_and_reports_actual_rej
     monkeypatch.setattr(tool, "execute", production_shape)
     source = project / "grid.css"
     source.write_text("body { background: #111; }")
-    def correction(messages):
+    def finish(messages):
         assert image_messages(messages), "inspection pixels must reach the provider"
         return ModelResponse.text(final)
     model.responses = iter([call("filesystem.write_text", {"path": str(source), "text": "body { background: #121212; }"}, "write"),
-        call("project.inspect", args, "inspect"), ModelResponse.text("Updated the dark-mode grid. Visual checks passed."), correction])
+        call("project.inspect", args, "inspect"), finish])
     policy = HostAccessPolicy.full_local(application_root=app, user_home=app.parent, acknowledged=True)
     result = runtime.run([{"role": "user", "content": PROMPT}], **run_arguments(app, project, policy))
-    assert len(model.requests) == 4 and result.capability_calls == 2
+    assert len(model.requests) == 3 and result.capability_calls == 2
     assert len(approvals) == 2 and len(executions) == 1
     assert source.read_text() == "body { background: #121212; }"
     if "Tests passed" not in final:
         assert result.status == AgentRunStatus.COMPLETED, result.message
-        assert result.assistant_text.startswith(final + "\n\n") and str(source) in result.assistant_text
+        assert result.assistant_text == final
     else:
         assert result.status == AgentRunStatus.INCOMPLETE
         assert "completed tests" in result.message
         report = json.loads(request_report(result.completion, result.completion_history))
-        assert report["final"]["unverified_claims"] == ["passed_checks", "completed_tests"]
+        assert report["final"]["unverified_claims"] == ["completed_tests"]
         assert str(project) not in json.dumps(report) and "grid.css" not in json.dumps(report)
         identity = command_identity("chat", "turn-1")
         reopened = runtime._run_store_factory(identity)
         try:
             assert not reopened.begin(identity, create=False)
-            assert reopened.record.result.completion.unverified_claims == ("passed_checks", "completed_tests")
+            assert reopened.record.result.completion.unverified_claims == ("completed_tests",)
         finally:
             reopened.close()
 

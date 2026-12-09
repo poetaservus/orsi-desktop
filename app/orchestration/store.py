@@ -190,6 +190,8 @@ class RunStore:
         return self._private_path / "nodes" / str(position)
 
     def _save(self, record, *, stage, node_position=None, node_positions=(), save_summary=True):
+        if self.record is not None and self.record.state != "running":
+            raise RunStateUnavailable("A terminal run cannot record more work.")
         if self.store is not None:
             try:
                 if self._indexed and record.result is not None and record.state != "running":
@@ -426,7 +428,10 @@ class RunStore:
         return tuple(retained)
 
     def finish(self, result):
+        if self.record.result is not None:
+            return self.record.result
         if result.status.value == "completed" and any(n.state in {"running", "uncertain"} for n in self.record.nodes):
             raise RunStateUnavailable("Unsettled tool work cannot complete its parent run.")
         self._save(self.record.model_copy(update={"state": "completed" if result.status.value == "completed" else "stopped", "result": result}),
                    stage="recording the final task outcome")
+        return self.record.result

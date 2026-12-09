@@ -57,6 +57,7 @@ class ResponsesStreamState:
         self.texts, self.refusals = [], []
         self.items, self.parts = {}, {}
         self._last_publish = 0.0
+        self._published_chars = None
         self.last_event = "none"
         self.last_event_supported = False
         self.last_event_fingerprint = None
@@ -76,9 +77,14 @@ class ResponsesStreamState:
                 and self.events == self._empty_lifecycle_events + 1)
 
     def publish(self, *, force=False):
-        if self.observer is None or not force and monotonic() - self._last_publish < 0.05:
+        # A terminal event may flush new deltas, but never redeliver the same snapshot.
+        if self.observer is None or self._published_chars == self.chars:
             return
-        self._last_publish = monotonic()
+        now = monotonic()
+        if not force and self._published_chars and now - self._last_publish < 0.05:
+            return
+        self._published_chars = self.chars
+        self._last_publish = now
         try:
             self.observer(self.partial_text or "")
         except Exception:

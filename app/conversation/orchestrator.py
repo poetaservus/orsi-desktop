@@ -613,8 +613,9 @@ class ConversationService:
         self._skill_observer = skill_observer
         self._reported_skill_name = None
         preview_setter = getattr(self.inference, "set_text_observer", None)
-        preview_attached = False
-        reviewing_completion = False
+        preview_lock = Lock()
+        preview_open = False
+        last_preview = None
 
         if context_observer is not None:
             display_observer = context_observer
@@ -624,371 +625,348 @@ class ConversationService:
                 report_activity(display_observer, budget)
             context_observer = capture_context
 
-        def observe_review(active):
-            nonlocal reviewing_completion
-            reviewing_completion = active
-            report_activity(progress_observer, ProgressPhase.REVIEW if active else ProgressPhase.WORK)
-
         def publish_preview(value):
-            if not reviewing_completion:
+            nonlocal last_preview
+            with preview_lock:
+                if not preview_open:
+                    return
                 if self._irui_requested:
                     from app.conversation.interactive import interactive_preview
                     value = interactive_preview(value)
-                text_observer(question_preview(value, hold_questions=form_candidate))
+                value = question_preview(value, hold_questions=form_candidate)
+                if value != last_preview:
+                    last_preview = value
+                    report_activity(text_observer, value)
+
+        def close_preview():
+            nonlocal preview_open
+            with preview_lock:
+                if not preview_open:
+                    return
+                preview_open = False
+            report_activity(preview_setter, None)
 
         def publish_activity(value):
-            report_activity(activity, progress_notice(locale, "Checking completion…" if reviewing_completion else value))
+            report_activity(activity, progress_notice(locale, value))
 
         cancellation_setter = getattr(self.inference, "set_request_cancellation", None)
         cancellation_attached = False
         activity_setter = getattr(self.inference, "set_activity_observer", None)
         activity_attached = False
         locale = "en"
-        completed_history_pending = False
+        finalizing = False
+        committed = False
         try:
-            report_activity(progress_observer, ProgressPhase.PREPARE)
-            with self._cancellation_lock:
-                if self._closed:
-                    raise RuntimeError("The conversation is closed.")
-                self._cancellation = source
-            source.token.raise_if_cancelled()
-            validate_bound_recipient(self.inference)
-            command = text.split(maxsplit=1)
-            if not scoped and command and command[0] == "/skill" and skill_name is None and not submitted_references:
-                # Local skill controls do not admit a turn or prepare a saved source.
-                locale = reply_locale(self.response_language_settings.current_code, text, self.store.messages())
-                if len(command) == 1:
-                    self._record_skill_event("deactivated", skill=self.active_skill, injected=False)
-                    self._active_skill_name = None
-                    self._references.reset()
-                    self._reference_runtime = None
-                    self._automatic_skill = None
-                    self.skill_selection = SkillSelection()
-                    self._context_measurement = None
-                    return notice(locale, "skill_off")
-                skill = self._activate_skill_locked(command[1])
-                label = skill.name if len(skill.name) <= 128 else skill.name[:125] + "..."
-                return notice(locale, "skill_on", name=json.dumps(label, ensure_ascii=True))
-            if not self._scope_accepts_inference():
-                raise TurnHistoryError("This conversation is outside the selected processing scope. "
-                    "Start a new chat and attach only the sources you want to use there.")
-            if _resume_turn_id is None:
-                self.store.check_new_attachments(submitted_references)
-            processing_scope = inference_scope(self.inference)
-            recall_message = None
-            if not scoped and _resume_turn_id is None and requests_earlier_workspace_recall(text):
-                recall_message = self._workspace_recall_message(
-                    text, processing_scope=processing_scope
-                )
-                if recall_message is not None:
-                    if live_delegated:
-                        raise TurnHistoryError("Ask for earlier workspace messages in the text composer.")
-                    scoped = True
+            turn_error = None
+            try:
+                report_activity(progress_observer, ProgressPhase.PREPARE)
+                with self._cancellation_lock:
+                    if self._closed:
+                        raise RuntimeError("The conversation is closed.")
+                    self._cancellation = source
+                source.token.raise_if_cancelled()
+                validate_bound_recipient(self.inference)
+                command = text.split(maxsplit=1)
+                if not scoped and command and command[0] == "/skill" and skill_name is None and not submitted_references:
+                    # Local skill controls do not admit a turn or prepare a saved source.
+                    locale = reply_locale(self.response_language_settings.current_code, text, self.store.messages())
+                    if len(command) == 1:
+                        self._record_skill_event("deactivated", skill=self.active_skill, injected=False)
+                        self._active_skill_name = None
+                        self._references.reset()
+                        self._reference_runtime = None
+                        self._automatic_skill = None
+                        self.skill_selection = SkillSelection()
+                        self._context_measurement = None
+                        return notice(locale, "skill_off")
+                    skill = self._activate_skill_locked(command[1])
+                    label = skill.name if len(skill.name) <= 128 else skill.name[:125] + "..."
+                    return notice(locale, "skill_on", name=json.dumps(label, ensure_ascii=True))
+                if not self._scope_accepts_inference():
+                    raise TurnHistoryError("This conversation is outside the selected processing scope. "
+                        "Start a new chat and attach only the sources you want to use there.")
+                if _resume_turn_id is None:
+                    self.store.check_new_attachments(submitted_references)
+                processing_scope = inference_scope(self.inference)
+                recall_message = None
+                if not scoped and _resume_turn_id is None and requests_earlier_workspace_recall(text):
+                    recall_message = self._workspace_recall_message(
+                        text, processing_scope=processing_scope
+                    )
+                    if recall_message is not None:
+                        if live_delegated:
+                            raise TurnHistoryError("Ask for earlier workspace messages in the text composer.")
+                        scoped = True
 
-            if _resume_turn_id is not None:
-                self.store.bind_processing_scope(processing_scope)
-            locale = reply_locale(self.response_language_settings.current_code, text, () if scoped else self.store.messages())
-            original_activity = activity
-            activity = lambda value: report_activity(original_activity, progress_notice(locale, value))
-            form_candidate = recall_message is None and question_forms_allowed(text) and (
-                question_form_candidate(text) or not scoped and self.store.has_pending_questions())
-
-            if recall_message is not None:
-                from app.conversation.image_followup import ImageRouteDecision
-
-                decision = ImageRouteDecision(
-                    "chat", "submitted_sources", submitted_references, "submitted", None
-                )
-            elif scoped:
-                from app.conversation.image_followup import image_route
-                decision = image_route(text, attachments=submitted_references,
-                    supported=getattr(self.inference, "supports_image_generation", False) is True)
-                if decision.route != "image_generation":
-                    decision = replace(decision, route="chat", reason="submitted_sources")
-            else:
-                decision = self.image_route_decision(text, attachments=submitted_references, skill_name=skill_name)
-            if (not scoped and decision.route == "agent" and not decision.references and decision.skill_name is None
-                    and not self.automatic_skills_enabled and not text.startswith("/")
-                    and is_social_turn(text)
-                    and all(not (message.attachments or message.generated_images or message.question_batch or message.stopped)
-                            and (message.role != "user" or is_social_turn(message.content))
-                            for message in self.store.visible_messages())):
-                decision = replace(decision, route="chat", reason="social_turn")
-            # Language identification can misclassify short or mixed-language
-            # transcripts. Only use the semantic selector for unresolved intent.
-            input_language = detect_language(text) if decision.reason == "ordinary_request" else None
-            if (not self._irui_requested and input_language is not None and input_language != "en"
-                    and getattr(self.inference, "supports_image_generation", False) is True
-                    and not text.lstrip().startswith(("/image ", "/skill"))):
-                from app.conversation.image_followup import image_route
-                from app.conversation.turn_presentation import latest_visual_sources, select_visual_intent
-                # No auxiliary model request may precede verification of newly
-                # submitted sources. The resolved route is admitted again below.
-                self._admit_attachments(submitted_references, source.token, verify=True)
-                messages = self.store.visible_messages(current_workspace_only=True)
-                implicit = latest_visual_sources(messages)
-                previous = next((message.content for message in reversed(messages) if message.role == "user"), "")
-                self.store.bind_processing_scope(processing_scope)
-                intent = select_visual_intent(self.inference, text,
-                    has_source=bool(any(ref.kind == "image" for ref in submitted_references) or implicit),
-                    skill_name=decision.skill_name, previous_request=previous, cancellation=source.token,
-                    completion_observer=auxiliary.extend)
-                decision = image_route(text, attachments=submitted_references, messages=messages,
-                    skill_name=decision.skill_name, intent=intent, implicit_sources=implicit)
-            record_route(log, decision, submitted_count=len(submitted_references),
-                skill_scope="message" if skill_name is not None else "session" if self._active_skill_name is not None else "none")
-            references = decision.references
-            image_turn = decision.route == "image_generation"
-            if image_turn and not self.image_generation_enabled:
-                raise InferenceUnavailable("Image generation is disabled. Enable it in Settings > General.")
-            report_activity(activity, "Preparing your request…")
-            if callable(activity_setter):
-                activity_setter(publish_activity)
-                activity_attached = True
-            self._documents.clear()
-            self._documents.allow_images = getattr(self.inference, "supports_local_image_inputs", False) is True
-            if references and self._local_documents_enabled():
-                report_activity(activity, "Reading attached images…" if any(r.kind == "image" for r in references) else "Reading attached documents…")
-            if self.supports_text_streaming and callable(cancellation_setter):
-                cancellation_setter(source.token)
-                cancellation_attached = True
-            self._admit_attachments(references, source.token, verify=True, include_history=not scoped)
-            if skill_name is not None and not scoped:
-                message_skill = self._activate_skill_locked(skill_name)
-            if self._history_persistence_failed:
-                raise TurnHistoryError("A settled turn could not be retained safely. Review its outcomes before retrying.")
-            prepare_inputs = getattr(self.inference, "prepare_attachment_context", None)
-            current = recall_message if recall_message is not None else {"role": "user", "content": text}
-            if references:
-                current["attachments"] = [r.model_dump(mode="json") for r in references]
-            if callable(prepare_inputs):
-                history = [] if scoped else self._stored_agent_history()
-                if has_attachments([*history, current]):
+                if _resume_turn_id is not None:
                     self.store.bind_processing_scope(processing_scope)
-                    prepare_inputs([*history, current], cancellation=source.token)
-            if _resume_turn_id is None and self.agent_runtime is not None:
-                pending = self.store.pending_turn()
-                if pending is not None:
-                    self._finish_interrupted_turn(pending,
-                        "New user input superseded the interrupted task. Its checkpoint and settled evidence remain available.")
-            turn_id = _resume_turn_id or self.store.begin_turn(text, attachments=references, cancellation=source.token,
-                                                               processing_scope=processing_scope)
-            if admission_observer is not None:
-                try:
-                    admission_observer()
-                except Exception:
-                    log.warning('The submitted-turn notification could not be delivered.')
-            self._context_measurement = None
-            self._active_turn_id = turn_id
-            self._turn_result = None
-            self._agent_history = self._stored_agent_history()
-            self._automatic_skill = None
-            self.skill_selection = SkillSelection()
-            if scoped:
-                record_skill_event("router", method="none", router_result="disabled", injected=False)
-            elif self._active_skill_name is not None:
-                self.skill_selection = SkillSelection(name=self._active_skill_name, reason="explicit")
-            elif self.automatic_skills_enabled and not image_turn:
-                candidates = tuple(SkillCandidate(skill.name, skill.description) for skill in self.skill_registry.list())
-                if candidates:
-                    report_activity(activity, "Choosing a skill…")
-                try:
-                    self.skill_selection = select_skill(self.inference, candidates=candidates, request=text,
-                                                       cancellation=source.token, completion_observer=auxiliary.extend)
-                except TaskCancelled:
-                    record_skill_event("router", method="automatic", router_result="cancelled", injected=False)
-                    raise
-                self._record_skill_event("router", skill=self.skill_registry.get(self.skill_selection.name)
-                    if self.skill_selection.name is not None else None, method="automatic",
-                    router_result=self.skill_selection.reason, injected=False)
-                if self.skill_selection.reason == "stop_failed":
-                    raise RuntimeError("Skill selection could not stop its model request safely.")
-                if self.skill_selection.name is not None:
-                    selected = self.skill_registry.get(self.skill_selection.name)
-                    if selected is not None and SkillCandidate(selected.name, selected.description) in candidates:
-                        self._automatic_skill = selected
-                    else:
-                        self.skill_selection = replace(self.skill_selection, name=None, reason="catalog_changed")
-                        record_skill_event("router", method="automatic", router_result="catalog_changed", injected=False)
-            else:
-                self.skill_selection = SkillSelection(reason="disabled")
-                record_skill_event("router", method="none", router_result="disabled", injected=False)
-            source.token.raise_if_cancelled()
-            if not scoped:
-                if self.active_skill is not None:
-                    report_activity(activity, "Reading skill guidance…")
-                self._references.prepare(self.active_skill, tools_enabled=self.agent_enabled, cancellation=source.token)
-                self._reference_runtime = self._references.scoped_runtime(self.agent_runtime,
-                    session_id=self._session_id, turn_id=turn_id)
-                if self._references.scope is not None:
-                    self.store.record_reference_scope(turn_id, self._references.scope)
-            self._agent_history = self._stored_agent_history()
-            if text_observer is not None and callable(preview_setter):
-                preview_setter(publish_preview)
-                preview_attached = True
-            if image_turn or decision.route == "chat" or self.agent_runtime is None:
-                report_activity(progress_observer, ProgressPhase.WORK)
-                if image_turn:
-                    current = {"role": "user", "content": text.removeprefix("/image ")}
-                    if references:
-                        current["attachments"] = [r.model_dump(mode="json") for r in references]
-                    answer = self.inference.generate_images([
-                        {"role": "system", "content": with_response_language(
-                            with_personality(CORE_INSTRUCTIONS, self.personality_settings.current),
-                            self.response_language_settings.current_code)},
-                        current])
-                    generated = CompletionText(answer)
-                    if generated.generated_images and not generated.completion.incomplete:
-                        answer = CompletionText(image_notice(locale, len(generated.generated_images)),
-                            generated.completion, generated.completion_history,
-                            generated_images=generated.generated_images, openai_response=generated.openai_response)
-                    source.token.raise_if_cancelled()
+                locale = reply_locale(self.response_language_settings.current_code, text, () if scoped else self.store.messages())
+                original_activity = activity
+                activity = lambda value: report_activity(original_activity, progress_notice(locale, value))
+                form_candidate = recall_message is None and question_forms_allowed(text) and (
+                    question_form_candidate(text) or not scoped and self.store.has_pending_questions())
+
+                if recall_message is not None:
+                    from app.conversation.image_followup import ImageRouteDecision
+
+                    decision = ImageRouteDecision(
+                        "chat", "submitted_sources", submitted_references, "submitted", None
+                    )
+                elif scoped:
+                    from app.conversation.image_followup import image_route
+                    decision = image_route(text, attachments=submitted_references,
+                        supported=getattr(self.inference, "supports_image_generation", False) is True)
+                    if decision.route != "image_generation":
+                        decision = replace(decision, route="chat", reason="submitted_sources")
                 else:
-                 answer = self._run_chat_turn(
-                     source, activity, context_observer=context_observer,
-                     voice_context=voice_context, submitted=current if scoped else None,
-                     retain_provider_replay=recall_message is None,
-                 )
-                value = CompletionText(answer)
-                self._turn_result = AgentRunResult(
-                    status=AgentRunStatus.INCOMPLETE if value.completion.incomplete else AgentRunStatus.COMPLETED,
-                    fulfillment=None if value.completion.incomplete else "unknown",
-                    assistant_text=None if value.completion.incomplete else str(value),
-                    partial_text=str(value) if value.completion.incomplete else None,
-                    message="The response is incomplete." if value.completion.incomplete else None,
-                    steps=1, capability_calls=0, protocol_failures=0,
-                    model_requests=1,
-                    completion=value.completion, completion_history=value.completion_history)
-            else:
-                report_activity(progress_observer, ProgressPhase.WORK)
-                answer = self._run_agent_turn(text, source, activity, observe_review, narrative_observer,
-                    resume=_resume_turn_id is not None, context_observer=context_observer,
-                    voice_context=voice_context, live_delegated=live_delegated)
-            from app.conversation.interactive import present_interactive
-            answer = present_interactive(answer, requested=self._irui_requested,
-                                         completed=self._turn_result.status == AgentRunStatus.COMPLETED)
-            allow_forms = form_candidate and self._turn_result.status == AgentRunStatus.COMPLETED
-            answer = present_questions(answer, allow_forms=allow_forms)
-            if (allow_forms and not image_turn and not self._irui_requested and self._question_projection_allowed
-                    and answer.question_batch is None
-                    and projection_candidate(answer)):
-                if callable(preview_setter):
-                    preview_setter(None)  # Internal form JSON must never stream into chat.
-                report_activity(activity, "Preparing questions…")
-                batch = project_questions(self.inference, request=text, answer=str(answer), cancellation=source.token,
-                                          completion_observer=auxiliary.extend)
-                answer = present_questions(CompletionText(answer, question_batch=batch))
+                    decision = self.image_route_decision(text, attachments=submitted_references, skill_name=skill_name)
+                if (not scoped and decision.route == "agent" and not decision.references and decision.skill_name is None
+                        and not self.automatic_skills_enabled and not text.startswith("/")
+                        and is_social_turn(text)
+                        and all(not (message.attachments or message.generated_images or message.question_batch or message.stopped)
+                                and (message.role != "user" or is_social_turn(message.content))
+                                for message in self.store.visible_messages())):
+                    decision = replace(decision, route="chat", reason="social_turn")
+                # Language identification can misclassify short or mixed-language
+                # transcripts. Only use the semantic selector for unresolved intent.
+                input_language = detect_language(text) if decision.reason == "ordinary_request" else None
+                if (not self._irui_requested and input_language is not None and input_language != "en"
+                        and getattr(self.inference, "supports_image_generation", False) is True
+                        and not text.lstrip().startswith(("/image ", "/skill"))):
+                    from app.conversation.image_followup import image_route
+                    from app.conversation.turn_presentation import latest_visual_sources, select_visual_intent
+                    # No auxiliary model request may precede verification of newly
+                    # submitted sources. The resolved route is admitted again below.
+                    self._admit_attachments(submitted_references, source.token, verify=True)
+                    messages = self.store.visible_messages(current_workspace_only=True)
+                    implicit = latest_visual_sources(messages)
+                    previous = next((message.content for message in reversed(messages) if message.role == "user"), "")
+                    self.store.bind_processing_scope(processing_scope)
+                    intent = select_visual_intent(self.inference, text,
+                        has_source=bool(any(ref.kind == "image" for ref in submitted_references) or implicit),
+                        skill_name=decision.skill_name, previous_request=previous, cancellation=source.token,
+                        completion_observer=auxiliary.extend)
+                    decision = image_route(text, attachments=submitted_references, messages=messages,
+                        skill_name=decision.skill_name, intent=intent, implicit_sources=implicit)
+                record_route(log, decision, submitted_count=len(submitted_references),
+                    skill_scope="message" if skill_name is not None else "session" if self._active_skill_name is not None else "none")
+                references = decision.references
+                image_turn = decision.route == "image_generation"
+                if image_turn and not self.image_generation_enabled:
+                    raise InferenceUnavailable("Image generation is disabled. Enable it in Settings > General.")
+                report_activity(activity, "Preparing your request…")
+                if callable(activity_setter):
+                    activity_setter(publish_activity)
+                    activity_attached = True
+                self._documents.clear()
+                self._documents.allow_images = getattr(self.inference, "supports_local_image_inputs", False) is True
+                if references and self._local_documents_enabled():
+                    report_activity(activity, "Reading attached images…" if any(r.kind == "image" for r in references) else "Reading attached documents…")
+                if self.supports_text_streaming and callable(cancellation_setter):
+                    cancellation_setter(source.token)
+                    cancellation_attached = True
+                self._admit_attachments(references, source.token, verify=True, include_history=not scoped)
+                if skill_name is not None and not scoped:
+                    message_skill = self._activate_skill_locked(skill_name)
+                if self._history_persistence_failed:
+                    raise TurnHistoryError("A settled turn could not be retained safely. Review its outcomes before retrying.")
+                prepare_inputs = getattr(self.inference, "prepare_attachment_context", None)
+                current = recall_message if recall_message is not None else {"role": "user", "content": text}
+                if references:
+                    current["attachments"] = [r.model_dump(mode="json") for r in references]
+                if callable(prepare_inputs):
+                    history = [] if scoped else self._stored_agent_history()
+                    if has_attachments([*history, current]):
+                        self.store.bind_processing_scope(processing_scope)
+                        prepare_inputs([*history, current], cancellation=source.token)
+                if _resume_turn_id is None and self.agent_runtime is not None:
+                    pending = self.store.pending_turn()
+                    if pending is not None:
+                        self._finish_interrupted_turn(pending,
+                            "New user input superseded the interrupted task. Its checkpoint and settled evidence remain available.")
+                turn_id = _resume_turn_id or self.store.begin_turn(text, attachments=references, cancellation=source.token,
+                                                                   processing_scope=processing_scope)
+                if admission_observer is not None:
+                    try:
+                        admission_observer()
+                    except Exception:
+                        log.warning('The submitted-turn notification could not be delivered.')
+                self._context_measurement = None
+                self._active_turn_id = turn_id
+                self._turn_result = None
+                self._agent_history = self._stored_agent_history()
+                self._automatic_skill = None
+                self.skill_selection = SkillSelection()
+                if scoped:
+                    record_skill_event("router", method="none", router_result="disabled", injected=False)
+                elif self._active_skill_name is not None:
+                    self.skill_selection = SkillSelection(name=self._active_skill_name, reason="explicit")
+                elif self.automatic_skills_enabled and not image_turn:
+                    candidates = tuple(SkillCandidate(skill.name, skill.description) for skill in self.skill_registry.list())
+                    if candidates:
+                        report_activity(activity, "Choosing a skill…")
+                    try:
+                        self.skill_selection = select_skill(self.inference, candidates=candidates, request=text,
+                                                           cancellation=source.token, completion_observer=auxiliary.extend)
+                    except TaskCancelled:
+                        record_skill_event("router", method="automatic", router_result="cancelled", injected=False)
+                        raise
+                    self._record_skill_event("router", skill=self.skill_registry.get(self.skill_selection.name)
+                        if self.skill_selection.name is not None else None, method="automatic",
+                        router_result=self.skill_selection.reason, injected=False)
+                    if self.skill_selection.reason == "stop_failed":
+                        raise RuntimeError("Skill selection could not stop its model request safely.")
+                    if self.skill_selection.name is not None:
+                        selected = self.skill_registry.get(self.skill_selection.name)
+                        if selected is not None and SkillCandidate(selected.name, selected.description) in candidates:
+                            self._automatic_skill = selected
+                        else:
+                            self.skill_selection = replace(self.skill_selection, name=None, reason="catalog_changed")
+                            record_skill_event("router", method="automatic", router_result="catalog_changed", injected=False)
+                else:
+                    self.skill_selection = SkillSelection(reason="disabled")
+                    record_skill_event("router", method="none", router_result="disabled", injected=False)
+                source.token.raise_if_cancelled()
+                if not scoped:
+                    if self.active_skill is not None:
+                        report_activity(activity, "Reading skill guidance…")
+                    self._references.prepare(self.active_skill, tools_enabled=self.agent_enabled, cancellation=source.token)
+                    self._reference_runtime = self._references.scoped_runtime(self.agent_runtime,
+                        session_id=self._session_id, turn_id=turn_id)
+                    if self._references.scope is not None:
+                        self.store.record_reference_scope(turn_id, self._references.scope)
+                self._agent_history = self._stored_agent_history()
+                if image_turn or decision.route == "chat" or self.agent_runtime is None:
+                    # Tool-capable provider requests may continue after returning text.
+                    # Agent answers enter chat only through the committed turn result.
+                    if text_observer is not None and callable(preview_setter):
+                        preview_open = True
+                        preview_setter(publish_preview)
+                    report_activity(progress_observer, ProgressPhase.WORK)
+                    if image_turn:
+                        current = {"role": "user", "content": text.removeprefix("/image ")}
+                        if references:
+                            current["attachments"] = [r.model_dump(mode="json") for r in references]
+                        answer = self.inference.generate_images([
+                            {"role": "system", "content": with_response_language(
+                                with_personality(CORE_INSTRUCTIONS, self.personality_settings.current),
+                                self.response_language_settings.current_code)},
+                            current])
+                        generated = CompletionText(answer)
+                        if generated.generated_images and not generated.completion.incomplete:
+                            answer = CompletionText(image_notice(locale, len(generated.generated_images)),
+                                generated.completion, generated.completion_history,
+                                generated_images=generated.generated_images, openai_response=generated.openai_response)
+                        source.token.raise_if_cancelled()
+                    else:
+                        answer = self._run_chat_turn(
+                            source, activity, context_observer=context_observer,
+                            voice_context=voice_context, submitted=current if scoped else None,
+                            retain_provider_replay=recall_message is None,
+                        )
+                    value = CompletionText(answer)
+                    self._turn_result = AgentRunResult(
+                        status=AgentRunStatus.INCOMPLETE if value.completion.incomplete else AgentRunStatus.COMPLETED,
+                        fulfillment=None if value.completion.incomplete else "unknown",
+                        assistant_text=None if value.completion.incomplete else str(value),
+                        partial_text=str(value) if value.completion.incomplete else None,
+                        message="The response is incomplete." if value.completion.incomplete else None,
+                        steps=1, capability_calls=0, protocol_failures=0,
+                        model_requests=1,
+                        completion=value.completion, completion_history=value.completion_history)
+                else:
+                    report_activity(progress_observer, ProgressPhase.WORK)
+                    answer = self._run_agent_turn(text, source, activity, narrative_observer,
+                        resume=_resume_turn_id is not None, context_observer=context_observer,
+                        voice_context=voice_context, live_delegated=live_delegated)
+                close_preview()
+                from app.conversation.interactive import present_interactive
+                answer = present_interactive(answer, requested=self._irui_requested,
+                                             completed=self._turn_result.status == AgentRunStatus.COMPLETED)
+                allow_forms = form_candidate and self._turn_result.status == AgentRunStatus.COMPLETED
+                answer = present_questions(answer, allow_forms=allow_forms)
+                if (allow_forms and not image_turn and not self._irui_requested and self._question_projection_allowed
+                        and answer.question_batch is None
+                        and projection_candidate(answer)):
+                    report_activity(activity, "Preparing questions…")
+                    try:
+                        batch = project_questions(self.inference, request=text, answer=str(answer), cancellation=source.token,
+                                                  completion_observer=auxiliary.extend)
+                        answer = present_questions(CompletionText(answer, question_batch=batch))
+                    except TaskCancelled:
+                        pass  # The accepted answer is available even if enrichment was stopped.
+                    except Exception:
+                        log.warning("The accepted reply could not be enriched with a question form.")
+            except Exception as exc:
+                close_preview()
+                if turn_id is None:
+                    if isinstance(exc, TaskCancelled):
+                        return "The response was stopped."
+                    raise
+                outcome = self._turn_result
+                if outcome is None:
+                    outcome = self._outcome_for_error(exc)
+                    self._turn_result = outcome
+                if outcome.status == AgentRunStatus.COMPLETED:
+                    log.warning("Reply presentation failed. The accepted answer was retained.")
+                    answer = CompletionText(outcome.assistant_text, outcome.completion, outcome.completion_history,
+                        generated_images=getattr(answer, "generated_images", ()))
+                else:
+                    turn_error = exc
+                    answer = _settled_partial_text(outcome)
+                    if not answer and isinstance(exc, TaskCancelled):
+                        answer = "The response was stopped."
+                    if answer and self._irui_requested:
+                        from app.conversation.interactive import present_interactive
+                        answer = present_interactive(answer, requested=True, completed=False)
+
             report_activity(activity, "Saving the conversation…")
             report_activity(progress_observer, ProgressPhase.FINALIZE)
-            completed_history_pending = self._turn_result.execution_completed
-            self.store.finish_turn(turn_id, self._turn_result, answer, auxiliary_completions=auxiliary)
-            completed_history_pending = False
-            auxiliary.clear()
-            self._agent_history = self._stored_agent_history()
-            return answer
-        except Exception as exc:
-            if completed_history_pending:
+            finalizing = True
+            try:
+                published = self.store.finish_turn(turn_id, self._turn_result, answer, auxiliary_completions=auxiliary)
+            except Exception:
                 self._history_persistence_failed = True
+                log.error("The terminal conversation outcome could not be saved.")
                 raise TurnHistoryError(
                     "The run ended, but its conversation history could not be saved. "
                     "Review retained results before continuing. No operation was replayed.") from None
-            if turn_id is not None:
-                outcome = self._turn_result
-                if outcome is None or outcome.status == AgentRunStatus.COMPLETED:
-                    prior_outcome = outcome
-                    value = CompletionText(exc.partial_text or "", exc.completion, exc.completion_history) \
-                        if isinstance(exc, IncompleteResponseError) else CompletionText("")
-                    if not isinstance(exc, IncompleteResponseError) and isinstance(getattr(exc, "completion", None), CompletionMetadata):
-                        value = CompletionText("", exc.completion, getattr(exc, "completion_history", (exc.completion,)))
-                    status = (AgentRunStatus.CANCELLED if isinstance(exc, TaskCancelled) or
-                              isinstance(exc, IncompleteResponseError) and exc.completion.finish_reason == "cancelled" else
-                              AgentRunStatus.INCOMPLETE if isinstance(exc, IncompleteResponseError) else
-                              AgentRunStatus.CONTEXT_LIMIT if isinstance(exc, AttachmentContextError) or (
-                                  isinstance(exc, CloudInferenceError) and exc.code == CloudErrorCode.CONTEXT_OVERFLOW) or (
-                                  isinstance(exc, SkillActivationError) and exc.code == SkillActivationErrorCode.CONTEXT_LIMIT) else
-                              AgentRunStatus.MODEL_UNAVAILABLE if isinstance(exc, InferenceUnavailable) else
-                              AgentRunStatus.INTERNAL_FAILURE)
-                    outcome = AgentRunResult(status=status, message=str(exc).strip()[:500] or "The turn stopped.",
-                        steps=prior_outcome.steps if prior_outcome else 0,
-                        capability_calls=prior_outcome.capability_calls if prior_outcome else 0,
-                        protocol_failures=prior_outcome.protocol_failures if prior_outcome else 0,
-                        model_requests=prior_outcome.model_requests if prior_outcome else 0,
-                        consecutive_format_failures=prior_outcome.consecutive_format_failures if prior_outcome else 0,
-                        semantic_corrections=prior_outcome.semantic_corrections if prior_outcome else 0,
-                        inference_requests=prior_outcome.inference_requests if prior_outcome else 0,
-                        estimated_input_tokens=prior_outcome.estimated_input_tokens if prior_outcome else 0,
-                        context_projections=prior_outcome.context_projections if prior_outcome else 0,
-                        context_compactions=prior_outcome.context_compactions if prior_outcome else 0,
-                        last_compaction=prior_outcome.last_compaction if prior_outcome else None,
-                        compaction_failures=prior_outcome.compaction_failures if prior_outcome else None,
-                        completion=prior_outcome.completion if prior_outcome else value.completion,
-                        completion_history=prior_outcome.completion_history if prior_outcome else value.completion_history,
-                        partial_text=prior_outcome.assistant_text if prior_outcome else str(value) or None,
-                        settled_calls=prior_outcome.settled_calls if prior_outcome else ())
-                    if prior_outcome is not None:
-                        outcome = outcome.model_copy(update={'review_failures': prior_outcome.review_failures,
-                            'delivered_visuals': prior_outcome.delivered_visuals,
-                            'completion_review': prior_outcome.completion_review, 'goal': prior_outcome.goal})
-                try:
-                    stopped_answer = _settled_partial_text(outcome)
-                    if stopped_answer and self._irui_requested:
-                        from app.conversation.interactive import present_interactive
-                        stopped_answer = present_interactive(stopped_answer, requested=True, completed=False)
-                    self.store.finish_turn(turn_id, outcome, stopped_answer, auxiliary_completions=auxiliary)
-                    auxiliary.clear()
-                    self._agent_history = self._stored_agent_history()
-                except Exception:
-                    self._history_persistence_failed = True
-                    self._agent_history.append({"role": "assistant", "content":
-                        f"Turn stopped ({outcome.status.value}). {outcome.message or 'History persistence failed.'}"})
-                    log.exception("Stopped turn outcomes could not be persisted.")
-                if isinstance(exc, TurnHistoryError):
-                    self._history_persistence_failed = True
-                self._turn_result = outcome
-            if isinstance(exc, TaskCancelled):
-                return "The response was stopped."
-            raise
+            committed = True
+            auxiliary.clear()
+            if turn_error is not None and not isinstance(turn_error, TaskCancelled):
+                raise turn_error
+            return published
         finally:
             self._auxiliary_completions = None
-            if auxiliary and not completed_history_pending:
+            if auxiliary and not finalizing:
                 try:
                     self.store.record_auxiliary_completions(auxiliary)
                     auxiliary.clear()
                 except Exception:
                     self._history_persistence_failed = True
                     log.warning("Auxiliary request accounting could not be retained.")
-            for reference in getattr(answer, "generated_images", ()):
-                self.store.attachment_store.discard_draft(reference)
+            if not committed:
+                for reference in getattr(answer, "generated_images", ()):
+                    report_activity(self.store.attachment_store.discard_draft, reference)
             self._skill_observer = None
             self._reported_skill_name = None
             if activity_attached:
-                activity_setter(None)
+                report_activity(activity_setter, None)
             if cancellation_attached:
-                cancellation_setter(None)
-            if preview_attached:
-                preview_setter(None)
-            if turn_id is not None and self._turn_result is not None:
-                record_turn(log, self._turn_result)
-                usage = self._turn_result.completion.usage
-                used = usage.total_tokens
-                if used is None and usage.input_tokens is not None and usage.output_tokens is not None:
-                    used = usage.input_tokens + usage.output_tokens
-                if used is not None:
-                    self._context_measurement = (self._context_measurement_key(), used)
+                report_activity(cancellation_setter, None)
+            close_preview()
             with self._cancellation_lock:
                 if self._cancellation is source:
                     self._cancellation = None
             if skill_name is not None and not scoped:
                 self._active_skill_name = previous_explicit_skill
                 self._automatic_skill = None if message_skill is not None else previous_automatic_skill
-                if message_skill is not None:
-                    self._record_skill_event("deactivated", skill=message_skill, method="explicit", injected=False)
             self._active_turn_id = None
             had_reference_runtime = self._reference_runtime is not None
-            self._references.finish()
             self._reference_runtime = None
             try:
-                if had_reference_runtime:
+                self._references.finish()
+                if committed or had_reference_runtime:
                     history = self._stored_agent_history()
                     if self._history_persistence_failed and self._turn_result is not None:
                         # Failed persistence must not erase settled non-reference
@@ -1001,8 +979,44 @@ class ConversationService:
                                     and settled.result.call_id not in retained):
                                 history.extend(settled.messages())
                     self._agent_history = history
+                if message_skill is not None:
+                    self._record_skill_event("deactivated", skill=message_skill, method="explicit", injected=False)
+                if turn_id is not None and self._turn_result is not None:
+                    record_turn(log, self._turn_result)
+                    usage = self._turn_result.completion.usage
+                    used = usage.total_tokens
+                    if used is None and usage.input_tokens is not None and usage.output_tokens is not None:
+                        used = usage.input_tokens + usage.output_tokens
+                    if used is not None:
+                        self._context_measurement = (self._context_measurement_key(), used)
+            except Exception:
+                log.warning("Conversation state could not be refreshed after the turn ended.")
             finally:
                 self._run_lock.release()
+
+    @staticmethod
+    def _outcome_for_error(error):
+        completion = getattr(error, "completion", None)
+        history = getattr(error, "completion_history", None)
+        if not isinstance(completion, CompletionMetadata):
+            completion = CompletionMetadata()
+        if isinstance(error, TaskCancelled) or (isinstance(error, IncompleteResponseError)
+                                                and completion.finish_reason == "cancelled"):
+            status = AgentRunStatus.CANCELLED
+        elif isinstance(error, IncompleteResponseError):
+            status = AgentRunStatus.INCOMPLETE
+        elif (isinstance(error, AttachmentContextError)
+              or isinstance(error, CloudInferenceError) and error.code == CloudErrorCode.CONTEXT_OVERFLOW
+              or isinstance(error, SkillActivationError) and error.code == SkillActivationErrorCode.CONTEXT_LIMIT):
+            status = AgentRunStatus.CONTEXT_LIMIT
+        elif isinstance(error, InferenceUnavailable):
+            status = AgentRunStatus.MODEL_UNAVAILABLE
+        else:
+            status = AgentRunStatus.INTERNAL_FAILURE
+        return AgentRunResult(status=status, message=str(error).strip()[:500] or "The turn stopped.",
+            steps=0, capability_calls=0, protocol_failures=0,
+            completion=completion, completion_history=history or (completion,),
+            partial_text=getattr(error, "partial_text", None) or None)
 
     def _workspace_recall_message(
         self, question: str, *, processing_scope: str
@@ -1069,7 +1083,6 @@ class ConversationService:
         text: str,
         source: CancellationSource,
         activity=None,
-        completion_review_observer=None,
         narrative_observer=None,
         *, resume=False, context_observer=None, voice_context=(), live_delegated=False,
     ) -> str:
@@ -1135,16 +1148,10 @@ class ConversationService:
                 if self._reference_runtime is not None else None,
             capability_names=capabilities,
             activity_observer=activity,
-            completion_review_observer=completion_review_observer,
             commentary_observer=narrative_observer,
             goal_request=text,
             context_observer=context_observer,
         )
-        if result.execution_completed:
-            reference_error = self._references.continuation_error(source.token)
-            if reference_error is not None:
-                result = result.model_copy(update={"status": AgentRunStatus.INTERNAL_FAILURE,
-                    "assistant_text": None, "partial_text": None, "fulfillment": None, "message": reference_error})
         self._turn_result = result
         if result.status == AgentRunStatus.CANCELLED:
             if result.partial_text:

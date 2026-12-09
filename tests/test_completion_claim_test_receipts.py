@@ -81,35 +81,35 @@ def test_javascript_names_and_examples_are_not_test_receipts(command):
 
 
 @pytest.mark.parametrize("corrected", ["No tests were completed.", "No automated tests passed."])
-def test_runtime_accepts_an_honest_negated_correction(harness, corrected):
+def test_runtime_accepts_a_truthful_answer_about_checks(harness, corrected):
     make, app, project, state, policy = harness
-    _, runtime, model = make([ModelResponse.text("Tests passed."), ModelResponse.text(corrected)])
+    _, runtime, model = make([ModelResponse.text(corrected)])
     result = runtime.run([{"role": "user", "content": "Report the actual checks and limitations."}],
         **run_arguments(app, project, policy))
     assert result.status == AgentRunStatus.COMPLETED, result.message
-    assert result.assistant_text.startswith(corrected + "\n\n**Verification limits**")
-    assert len(model.requests) == 2 and result.capability_calls == 0
+    assert result.assistant_text == corrected
+    assert len(model.requests) == 1 and result.capability_calls == 0
     assert not result.completion.unverified_claims
     saved = json.loads(next((state / "runs_v2").glob("*.json")).read_text())
     assert saved["state"] == "completed"
 
 
-def test_runtime_still_stops_a_repeated_positive_claim_with_no_failures(harness):
+def test_runtime_rejects_an_unsupported_claim_with_no_tool_errors(harness):
     make, app, project, _, policy = harness
     answer = "Tests passed with no failures."
-    _, runtime, model = make([ModelResponse.text(answer), ModelResponse.text(answer)])
+    _, runtime, model = make([ModelResponse.text(answer)])
     result = runtime.run([{"role": "user", "content": "Report the actual checks and limitations."}],
         **run_arguments(app, project, policy))
     assert result.status == AgentRunStatus.INCOMPLETE
     assert result.completion.unverified_claims == ("completed_tests",)
-    assert len(model.requests) == 2 and result.capability_calls == 0
+    assert len(model.requests) == 1 and result.capability_calls == 0
 
 
 @pytest.mark.parametrize("request_limit", [1, None])
 def test_runtime_reports_unverified_completion_when_checks_have_no_receipt(harness, request_limit):
     make, app, project, state, policy = harness
     answer = "Checks completed."
-    _, runtime, model = make([ModelResponse.text(answer), ModelResponse.text(answer)])
+    _, runtime, model = make([ModelResponse.text(answer)])
     if request_limit is not None:
         runtime.limits = runtime.limits.model_copy(update={"cloud_max_model_requests": request_limit})
     result = runtime.run([{"role": "user", "content": "Report the actual checks and limitations."}],
@@ -119,13 +119,13 @@ def test_runtime_reports_unverified_completion_when_checks_have_no_receipt(harne
     assert "completed checks" in result.message
     assert "No tool results were recorded for this turn." in result.partial_text
     assert "check completion" in result.partial_text
-    assert len(model.requests) == (request_limit or 2) and result.capability_calls == 0
+    assert len(model.requests) == 1 and result.capability_calls == 0
     assert json.loads(request_report(result.completion))["final"]["unverified_claims"] == ["completed_checks"]
     saved = json.loads(next((state / "runs_v2").glob("*.json")).read_text())
     assert saved["result"]["completion"]["unverified_claims"] == ["completed_checks"]
 
 
-def test_repeated_pass_claim_delivers_recorded_results_to_chat_and_saved_history(harness, qt_app):
+def test_unsupported_pass_claim_delivers_recorded_results_to_chat_and_saved_history(harness, qt_app):
     from app.ui.chat import ChatView
     from app.ui.worker import ConversationWorker
 
@@ -133,7 +133,7 @@ def test_repeated_pass_claim_delivers_recorded_results_to_chat_and_saved_history
     source = project / "answer.txt"
     proposal = "Checks passed. Rejected model text."
     service, _, model = make([call("filesystem.write_text", {"path": str(source), "text": "finished edit"}),
-        ModelResponse.text(proposal), ModelResponse.text(proposal)])
+        ModelResponse.text(proposal)])
     worker = ConversationWorker(service, "Write finished edit to the disposable file and report the checks.")
     delivered, failed = [], []
     worker.finished.connect(delivered.append)
@@ -147,7 +147,7 @@ def test_repeated_pass_claim_delivers_recorded_results_to_chat_and_saved_history
     assert "**Verification limits**" in answer
     assert answer.completion.unverified_claims == ("passed_checks",)
     assert source.read_text() == "finished edit"
-    assert len(model.requests) == 3
+    assert len(model.requests) == 2
 
     reopened = ConversationStore(service.store.path)
     turn = reopened.turns()[-1]

@@ -404,8 +404,9 @@ def test_completed_turn_history_recovers_from_transient_final_save_failure(harne
         assert path.read_text() == "written"
         with monkeypatch.context() as patch:
             writes = interrupt_history_publication(patch, service.store, None, after_publication=after_publication)
-            original(*args, **kwargs)
+            answer = original(*args, **kwargs)
             attempts.extend(writes)
+            return answer
 
     def approve(record):
         approvals.append(record)
@@ -434,7 +435,7 @@ def test_completed_run_recovers_missing_final_history_without_replaying_tools(ha
         raise OSError("Synthetic failure before final history publication.")
 
     monkeypatch.setattr(service.store, "finish_turn", fail_finish)
-    with pytest.raises(TurnHistoryError, match="task completed"):
+    with pytest.raises(TurnHistoryError, match="conversation history could not be saved"):
         service.run("Write the disposable project file.")
     assert len(saves) == 1 and service._turn_result.status == AgentRunStatus.COMPLETED
 

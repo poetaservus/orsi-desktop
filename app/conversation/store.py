@@ -302,7 +302,7 @@ class ConversationStore:
         self._provider_ids = set()
         self._staged_turn_id = None
         self._staged_calls = {}
-        self._staged_responses = []
+        self._staged_responses = {}
         self._staged_replay_bytes = 0
         from app.vault.attachments import VaultAttachmentStore
         self._evidence_path = (self.path / "pending_evidence_v1"
@@ -606,10 +606,12 @@ class ConversationStore:
     def stage_response(self, turn_id, scope, replay):
         with self._lock:
             self._stage_turn(turn_id)
+            if scope in self._staged_responses:
+                return
             stored = StoredOpenAIResponse(provider_message_id=scope, replay=replay)
             size = len(stored.model_dump_json().encode("utf-8"))
             if self._staged_replay_bytes + size <= _MAX_CONVERSATION_BYTES:
-                self._staged_responses.append(stored)
+                self._staged_responses[scope] = stored
                 self._staged_replay_bytes += size
 
     def _turn_calls(self, turn):
@@ -620,14 +622,23 @@ class ConversationStore:
         return calls
 
     def finish_turn(self, turn_id: str, outcome: AgentRunResult, answer: str | None = None, *, auxiliary_completions=()) -> str:
-        images = attachment_references(getattr(answer, "generated_images", ()))
+        """Publish the first terminal outcome and its assistant message together."""
         with self.attachment_store.protect_drafts(), self._lock:
+            existing = self._turn(self._conversation, turn_id)
+            if existing.outcome is not None:
+                # Some older stopped records have no assistant message.
+                if existing.assistant_index is None:
+                    return existing.outcome.assistant_text or self._stopped_text(existing.outcome)
+                saved = self._conversation.messages[existing.assistant_index]
+                return CompletionText(saved.content, existing.outcome.completion, existing.outcome.completion_history,
+                    generated_images=saved.generated_images, question_batch=saved.question_batch,
+                    interactive_response=saved.interactive_response, interactive_issue=saved.interactive_issue,
+                    office_failure=saved.office_failure, generated_files=saved.generated_files)
+            images = attachment_references(getattr(answer, "generated_images", ()))
             for reference in images:
                 self.attachment_store.verify(reference)
             proposed = self._conversation.model_copy(deep=True)
             turn = self._turn(proposed, turn_id)
-            if turn.outcome is not None:
-                raise TurnHistoryError("A terminal turn cannot be completed twice.")
             # The result also contains calls on an observer failure. Never lose that evidence.
             retained = {item.result.call_id: item for item in turn.settled_calls}
             for item in outcome.settled_calls:
@@ -638,7 +649,7 @@ class ConversationStore:
             turn.settled_calls = list(retained.values())
             replay_start = len(turn.provider_responses)
             if outcome.status == AgentRunStatus.COMPLETED and turn_id == self._staged_turn_id:
-                turn.provider_responses.extend(self._staged_responses)
+                turn.provider_responses.extend(self._staged_responses.values())
             if turn.goal is not None or outcome.goal is not None:
                 version = turn.goal.evidence_version if turn.goal is not None else outcome.goal.evidence_version
                 goal = replay_goal(TaskGoal(goal_id=turn_id, objective=proposed.messages[turn.user_index].content,
@@ -649,7 +660,7 @@ class ConversationStore:
             turn.outcome = outcome.model_copy(update={"settled_calls": ()})
             turn.ended_at = _now()
             turn.assistant_index = len(proposed.messages)
-            value = answer if answer is not None else self._stopped_text(outcome)
+            value = answer if answer is not None else outcome.assistant_text or self._stopped_text(outcome)
             value = CompletionText(value, outcome.completion, outcome.completion_history, office_failure=outcome.office_failure)
             value = present_questions(value, allow_forms=outcome.status == AgentRunStatus.COMPLETED)
             proposed.messages.append(ChatMessage(role="assistant", content=str(value), turn_id=turn_id,

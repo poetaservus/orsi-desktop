@@ -369,14 +369,13 @@ def _github_rate_limit(settled):
     return False
 
 
-def handover_limits(missing, settled, *, answer=""):
+def handover_limits(missing, settled):
     topics = {"completed tests": "test outcomes", "passed checks": "passing checks",
               "completed checks": "check completion", "completed inspection": "inspection results"}
     limits = "The original claims about " + " and ".join(
         topics.get(label, label) for label in missing) + " remain unverified."
     if _github_rate_limit(settled):
-        if not re.search(r"\bgit\s*hub\b.{0,100}\brate[- ]limit", answer, re.I):
-            limits += " A GitHub API command reported a rate limit."
+        limits += " A GitHub API command reported a rate limit."
     return "**Verification limits**\n" + limits
 
 
@@ -384,11 +383,6 @@ def completion_handover(missing, settled, required=()):
     summary = recorded_results_summary(settled)
     # Keep useful receipt counts, without putting a generic status dump ahead of the handover.
     work = "\n".join(summary.splitlines()[3:]) if settled else summary
-    return "\n\n".join(section for section in (
-        handover_files(settled, required), handover_limits(missing, settled), work) if section)
-
-
-def claim_feedback(missing, settled=()):
     successful_commands = _successful_commands(settled)
     relevant = {"test": "completed tests" in missing,
                 "build": "passed checks" in missing,
@@ -398,12 +392,5 @@ def claim_feedback(missing, settled=()):
         if relevant[kind]
         and _verified_check(settled, successful_commands, kind, require_pass=True, recorded_only=True)
         and not _verified_check(settled, successful_commands, kind, require_pass=True)]
-    earlier_results = (" Preserve supported deliverables and distinguish earlier recorded outcomes from current "
-        "verification. If relevant, use the exact wording: " + " ".join(recorded)) if recorded else ""
-    return {"role": "system", "content":
-        "The proposed answer claims " + " and ".join(missing) + " without supporting current tool receipts. "
-        "Write one final handover using the settled evidence. Preserve supported completed work, artifact locations, "
-        "and launch instructions. State failed, blocked, unrun, or unverified checks and the observed reason when available. "
-        "Report each qualifying success at its actual scope. Return final text only. Do not call tools, repeat work, "
-        "or use an unsupported claim from the proposal as evidence."
-        + earlier_results}
+    return "\n\n".join(section for section in (
+        handover_files(settled, required), handover_limits(missing, settled), " ".join(recorded), work) if section)

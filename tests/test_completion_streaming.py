@@ -1,9 +1,5 @@
-"""Assessment-only streams cannot erase or replace the visible user answer."""
-import asyncio
-from concurrent.futures import ThreadPoolExecutor
+"""Preview rendering and final reply handoff in the Qt conversation view."""
 import json
-import os
-from threading import Event
 
 import pytest
 
@@ -89,14 +85,12 @@ def test_successful_reply_keeps_stage_and_cloud_timings_in_technical_details(win
 
 @pytest.mark.parametrize("mode", ["local", "cloud"])
 def test_clarification_handoff_unlocks_composer_and_retains_interview(tmp_path, monkeypatch, mode):
-    """Exercise the real UI handoff with scripted assessments, not model-quality claims."""
     from PySide6.QtWidgets import QApplication
     from app.agent.contracts import AgentRunStatus
     from app.inference.protocol import ModelResponse
     from app.ui.main_window import MainWindow
     from tests.test_attachment_composer import wait_for
     from tests.test_bounded_edit_recovery import RoomyScriptedModel
-    from tests.test_current_task_completion import review
     from tests.test_skill_activation import make_service, skill_payload
 
     app = QApplication.instance() or QApplication([])
@@ -105,8 +99,7 @@ def test_clarification_handoff_unlocks_composer_and_retains_interview(tmp_path, 
         "1. What work should it showcase?\n2. Who is the audience?\n3. What style should it use?")
     answers = "Photography, prospective clients, and a minimal monochrome style."
     final = "```text\nCreate a minimal monochrome photography portfolio for prospective clients.\n```"
-    model = RoomyScriptedModel([ModelResponse.text(questions), review(),
-        ModelResponse.text(final), review(goal_id="turn-2")], auto_review=False)
+    model = RoomyScriptedModel([ModelResponse.text(questions), ModelResponse.text(final)], auto_review=False)
     model.mode = mode
     service, _ = make_service(tmp_path, model=model, agent=True,
         body="Ask three clarification questions first. After the user answers, write one complete fenced prompt.")
@@ -123,18 +116,20 @@ def test_clarification_handoff_unlocks_composer_and_retains_interview(tmp_path, 
         assert service.store.visible_messages()[-1].content == questions
         assert service._turn_result.status == AgentRunStatus.COMPLETED
         assert not service._turn_result.completion.incomplete
-        assert skill_payload(model.requests[0])["name"] == "style"
+        skill_messages = [message for message in model.requests[0]
+                          if message["role"] == "system" and "\nACTIVE SKILL\n" in message["content"]]
+        assert skill_payload(skill_messages)["name"] == "style"
 
         window.input.setPlainText(answers)
         window.submit()
         wait_for(lambda: window.thread is None)
         assert window.input.isEnabled() and window.send.isEnabled()
         assert service.store.visible_messages()[-1].content == final
-        assert [m for m in model.requests[2] if m["role"] in {"user", "assistant"}] == [
+        assert [m for m in model.requests[1] if m["role"] in {"user", "assistant"}] == [
             {"role": "user", "content": request},
             {"role": "assistant", "content": questions},
             {"role": "user", "content": answers}]
-        assert len(model.requests) == 4 and len(window.chat._messages) == 4
+        assert len(model.requests) == 2 and len(window.chat._messages) == 4
         assert all(turn.outcome.status == AgentRunStatus.COMPLETED for turn in service.store.turns())
     finally:
         window.close()
@@ -142,51 +137,31 @@ def test_clarification_handoff_unlocks_composer_and_retains_interview(tmp_path, 
         app.processEvents()
 
 
-def test_review_stream_preserves_preview_replay_and_next_turn(make_engine, tmp_path):
+def test_agent_commit_keeps_provider_replay_and_next_turn(make_engine, tmp_path):
     import httpx
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication
-    from app.ui.chat import ChatView
-    from app.ui.worker import ConversationWorker
-    from tests.test_attachment_composer import wait_for
 
-    app = QApplication.instance() or QApplication([])
-    candidate = ("Project summary.\n\n" + "The source contains the application and its styles. " * 20).rstrip()
-    next_answer = "The follow-up answer."
-    held, release = Event(), Event()
     requests = []
-
-    class ReviewStream(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            values = events(response(json.dumps({"goal_id": "turn-1", "status": "ready", "remaining": []}),
-                id="resp-3"))
-            for value in values[:-1]:
-                yield encode([value])
-            held.set()
-            while not release.is_set():
-                await asyncio.sleep(.01)
-            yield encode(values[-1:])
+    first_answer = "The project contains the inspected folder."
+    next_answer = "The follow-up answer."
 
     def handle(request):
         body = json.loads(request.content)
         requests.append(body)
         index = len(requests)
-        assert body["tool_choice"] == ("none" if index in (3, 5) else "auto")
-        if index == 3:
-            assert any(item.get("type") == "function_call" for item in body["input"])
-            assert any(item.get("type") == "function_call_output" for item in body["input"])
-            return httpx.Response(200, stream=ReviewStream(), headers={"content-type": "text/event-stream"})
         if index == 1:
             definition = runtime.registry.model_definitions()[0]
-            payload = response(id="resp-2", output=[function(definition, {"path": str(tmp_path)}, call_id="call-2")])
-        elif index in (2, 4):
-            payload = response(candidate if index == 2 else next_answer, id=f"resp-{index}")
+            payload = response(id="resp_stat", output=[function(definition, {"path": str(tmp_path)}, call_id="call_stat")])
         else:
-            assert index == 5
-            payload = response(json.dumps({"goal_id": "turn-2", "status": "ready", "remaining": []}), id="resp-5")
-        for item in payload["output"]:
-            if item["type"] == "message":
-                item["id"] = f"msg-{index}"
+            assert index in (2, 3)
+            if index == 2:
+                assert any(item.get("call_id") == "call_stat" and item["type"] == "function_call_output"
+                           for item in body["input"])
+            else:
+                prior_answers = [part["text"] for item in body["input"] if item.get("role") == "assistant"
+                                 for part in item.get("content", ()) if part.get("type") == "output_text"]
+                assert prior_answers == [first_answer]
+            payload = response(first_answer if index == 2 else next_answer, id=f"resp_{index}")
+            payload["output"][0]["id"] = f"msg_{index}"
         return httpx.Response(200, content=encode(events(payload)), headers={"content-type": "text/event-stream"})
 
     engine = make_engine(handle)
@@ -195,84 +170,15 @@ def test_review_stream_preserves_preview_replay_and_next_turn(make_engine, tmp_p
         portable_root=tmp_path, state_directory=tmp_path / "state", host_access_policy=policy)
     service = ConversationService(engine, ConversationStore(tmp_path / "chat.json"), agent_runtime=runtime,
         portable_root=tmp_path, allowed_read_roots=(tmp_path,), host_access_policy=policy)
-    chat = ChatView()
-    chat.resize(800, 500)
-    chat.show()
-    chat.set_thinking(True)
-    worker = ConversationWorker(service, "Summarize the project")
-    previews, answers, errors, activities = [], [], [], []
-    worker.text_updated.connect(previews.append)
-    worker.text_updated.connect(chat.set_stream_preview)
-    worker.finished.connect(answers.append)
-    worker.failed.connect(errors.append)
-    worker.activity.connect(activities.append)
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(worker.run)
-            try:
-                wait_for(lambda: held.is_set() or future.done())
-                assert held.is_set() and not future.done()
-                assert chat.stream_preview.text() == candidate
-                assert previews[-1] == candidate
-                assert activities[-1] == "Checking completion…"
-            finally:
-                release.set()
-            wait_for(future.done)
-            future.result()
-        assert not errors and len(answers) == 1 and candidate in answers[0]
-        assert previews[previews.index(candidate):] == [candidate]
-        chat.set_thinking(False)
-        chat.add_message("Agent", answers[0])
-        assert chat.stream_preview.text() == "" and len(chat._messages) == 1
-        assert engine._text_observer is None
-        follow_up_previews = []
-        assert next_answer in service.run("A follow-up request", text_observer=follow_up_previews.append)
-        assert next_answer in follow_up_previews and candidate not in follow_up_previews
-        assert engine._text_observer is None and len(requests) == 5
-    finally:
-        release.set()
-        chat.close()
-        service.shutdown()
-        app.processEvents()
-
-
-def test_noncompliant_review_cursor_is_not_executed_or_replayed(make_engine, tmp_path):
-    import httpx
-    requests = []
-    candidate = "The requested project summary."
-
-    def handle(request):
-        body = json.loads(request.content)
-        requests.append(body)
-        index = len(requests)
-        if index == 2:
-            assert body["tool_choice"] == "none"
-            definition = runtime.registry.model_definitions()[0]
-            payload = response(id="resp-rejected-review", output=[function(definition,
-                {"path": str(tmp_path / "static"), "cursor": "0", "max_entries": 50}, call_id="bad-review-cursor")])
-        else:
-            assert index in (1, 3)
-            if index == 3:
-                assert body["tool_choice"] == "none"
-                assert all(item.get("call_id") != "bad-review-cursor" for item in body["input"])
-            payload = response(candidate if index == 1 else json.dumps({"goal_id": "turn-1", "status": "ready", "remaining": []}),
-                id=f"resp-{index}")
-            payload["output"][0]["id"] = f"msg-{index}"
-        return httpx.Response(200, content=encode(events(payload)), headers={"content-type": "text/event-stream"})
-
-    engine = make_engine(handle)
-    policy = HostAccessPolicy.full_local(application_root=tmp_path, user_home=tmp_path, acknowledged=True)
-    runtime = build_agent_runtime(engine, config=AgentFeatureConfig(filesystem_stat_enabled=True,
-        filesystem_list_enabled=True, full_local_read_enabled=True),
-        portable_root=tmp_path, state_directory=tmp_path / "state", host_access_policy=policy)
-    service = ConversationService(engine, ConversationStore(tmp_path / "chat.json"), agent_runtime=runtime,
-        portable_root=tmp_path, allowed_read_roots=(tmp_path,), host_access_policy=policy)
     previews = []
     try:
-        assert service.run("Summarize the project", text_observer=previews.append) == candidate
-        assert service._turn_result.protocol_failures == 1
-        assert service._turn_result.capability_calls == 0 and not service._turn_result.settled_calls
-        assert previews[previews.index(candidate):] == [candidate]
+        assert service.run("Summarize the project", text_observer=previews.append) == first_answer
+        assert service.run("Follow up on the project", text_observer=previews.append) == next_answer
+        assert not previews
         assert len(requests) == 3
+        restored = ConversationStore(service.store.path)
+        assert [item.content for item in restored.visible_messages() if item.role == "assistant"] == [first_answer, next_answer]
+        assert len(restored.turns()[0].provider_responses) == 2
+        assert len(restored.turns()[1].provider_responses) == 1
     finally:
         service.shutdown()

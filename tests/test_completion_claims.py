@@ -10,9 +10,8 @@ from app.agent.bootstrap import build_agent_runtime
 from app.agent.contracts import AgentRunStatus, SettledCall
 from app.capabilities.contracts import CapabilityResult, CapabilityErrorCode as Code
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
-from app.inference.completion import CompletionMetadata
 from app.inference.openai_replay import OpenAIReplay
-from app.orchestration.completion_claims import claim_feedback, completion_handover, unsupported_claims, _test_command
+from app.orchestration.completion_claims import completion_handover, unsupported_claims, _test_command
 from app.security.host_access import HostAccessPolicy
 from app.security.tool_result_paths import ToolResultPaths
 from app.settings.agent import AgentFeatureConfig
@@ -180,7 +179,7 @@ def test_scoped_clone_success_is_independent_of_unavailable_browser_and_failed_p
     assert unsupported_claims(answer, [clone, failed, python, browser]) == ("passed checks",)
 
 
-def test_completion_correction_retains_a_truthful_partial_tool_report(tmp_path, monkeypatch):
+def test_unsupported_completion_retains_a_truthful_partial_tool_report(tmp_path, monkeypatch):
     from app.capabilities.project_verification import ProjectInspectCapability
     from app.capabilities.shell_run import ShellRunCapability
 
@@ -198,12 +197,11 @@ def test_completion_correction_retains_a_truthful_partial_tool_report(tmp_path, 
 
     monkeypatch.setattr(ShellRunCapability, "execute", run_shell)
     monkeypatch.setattr(ProjectInspectCapability, "execute", inspect)
-    answer = "Git clone succeeded. Python exited with 9009. Browser inspection was unavailable."
     model = Replay([
         call("shell.run", {"workdir": str(tmp_path), "command": "git clone https://example.test/repo.git copy"}, "git"),
         call("shell.run", {"workdir": str(tmp_path), "command": "python --version"}, "python"),
         call("project.inspect", {"project_path": str(tmp_path), "kind": "browser", "url": "http://127.0.0.1:8000/"}, "browser"),
-        ModelResponse.text("All checks passed."), ModelResponse.text(answer),
+        ModelResponse.text("All checks passed."),
     ])
     policy = HostAccessPolicy.full_local(application_root=app, user_home=tmp_path, acknowledged=True)
     runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True, shell_run_enabled=True,
@@ -214,10 +212,11 @@ def test_completion_correction_retains_a_truthful_partial_tool_report(tmp_path, 
         result = runtime.run([{"role": "user", "content": "Try Git, Python and browser inspection. Report the results."}],
             session_id="completion-partial", turn_id="turn-1", portable_root=app,
             allowed_read_roots=(tmp_path,), host_access_policy=policy)
-        assert result.status == AgentRunStatus.COMPLETED
-        assert result.assistant_text.startswith(answer + "\n\n**Verification limits**")
-        assert len(result.settled_calls) == 3 and len(model.requests) == 5
-        assert not result.completion.unverified_claims
+        assert result.status == AgentRunStatus.INCOMPLETE
+        assert "**Verification limits**" in result.partial_text
+        assert "All checks passed" not in result.partial_text
+        assert len(result.settled_calls) == 3 and len(model.requests) == 4
+        assert result.completion.unverified_claims == ("passed_checks",)
     finally:
         runtime.shutdown()
 
@@ -233,7 +232,7 @@ def test_recorded_test_outcome_survives_delivery_writes_without_claiming_current
     assert unsupported_claims(reported + "\nTests passed.", settled) == ("completed tests",)
     assert unsupported_claims(reported + " And all current tests passed.", settled) == ("completed tests",)
     assert unsupported_claims(reported, [package]) == ("completed tests",)
-    assert reported in claim_feedback(("completed tests",), settled)["content"]
+    assert reported in completion_handover(("completed tests",), settled)
 
 
 def _native_text(content, identity):
@@ -244,15 +243,13 @@ def _native_text(content, identity):
     return ModelResponse.text(content).model_copy(update={"openai_response": replay})
 
 
-@pytest.mark.parametrize("rewrite", ["qualified", "overclaim", "tool", "interrupted", "provider_error"])
-def test_rate_limited_task_hands_over_its_launcher_in_the_original_turn(tmp_path, monkeypatch, rewrite):
+def test_rate_limited_task_hands_over_its_launcher_in_the_original_turn(tmp_path, monkeypatch):
     from app.capabilities.shell_run import ShellRunCapability
 
     app, project = tmp_path / "app", tmp_path / "private project"
     app.mkdir()
     project.mkdir()
     launcher = project / "Start App.cmd"
-    unexpected = project / "unexpected.txt"
 
     def rate_limited(self, args, context):
         assert args.command == "gh api repos/example/project"
@@ -260,28 +257,12 @@ def test_rate_limited_task_hands_over_its_launcher_in_the_original_turn(tmp_path
                 "stop_reason": None, "owned_processes_released": True,
                 "output": "gh: API rate limit exceeded (HTTP 403)\nUntrusted detail: C:\\secret\\private.txt"}
 
-    def correct(messages):
-        assert "All checks passed" in messages[-2]["content"]
-        for requirement in ("artifact locations", "launch instructions", "unverified", "Do not call tools"):
-            assert requirement in messages[-1]["content"]
-        if rewrite == "tool":
-            return call("filesystem.write_text", {"path": str(unexpected), "text": "must not run"}, "after-guard")
-        if rewrite == "provider_error":
-            raise TimeoutError("Unpublished provider error")
-        if rewrite == "interrupted":
-            return ModelResponse.text("Unpublished partial text").model_copy(update={
-                "completion": CompletionMetadata(interrupted=True, finish_reason="length")})
-        if rewrite == "overclaim":
-            return _native_text("Tests passed. Rejected rewrite.", "rejected-rewrite")
-        return _native_text("The launcher was written. GitHub API verification was rate-limited.", "qualified-rewrite")
-
     monkeypatch.setattr(ShellRunCapability, "execute", rate_limited)
     model = Replay([
         call("filesystem.write_text", {"path": str(launcher), "text": "@echo off\necho Ready"}, "write"),
         call("shell.run", {"workdir": str(project), "command": "gh api repos/example/project"}, "verify"),
         call("filesystem.stat", {"path": str(launcher)}, "stat"),
         _native_text("All checks passed. Double-click Start App.cmd.", "rejected-original"),
-        correct,
     ])
     policy = HostAccessPolicy.full_local(application_root=app, user_home=tmp_path, acknowledged=True)
     runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True,
@@ -293,18 +274,16 @@ def test_rate_limited_task_hands_over_its_launcher_in_the_original_turn(tmp_path
         result = runtime.run([{"role": "user", "content": "Prepare the application and report how to launch it and what was verified."}],
             session_id="rate-limited-handover", turn_id="turn-1", portable_root=app,
             allowed_read_roots=(project,), host_access_policy=policy, response_observer=lambda _, replay: staged.append(replay))
-        complete = rewrite == "qualified"
-        assert result.status == (AgentRunStatus.COMPLETED if complete else AgentRunStatus.INCOMPLETE), result.message
-        handover = result.assistant_text if complete else result.partial_text
+        assert result.status == AgentRunStatus.INCOMPLETE, result.message
+        handover = result.partial_text
         assert str(launcher) in handover and "double-click" in handover
         assert "GitHub API" in handover and "rate limit" in handover.replace("rate-limited", "rate limit")
         assert "**Verification limits**" in handover
-        for rejected in ("All checks passed", "Tests passed", "Rejected rewrite", "Unpublished", "private.txt"):
+        for rejected in ("All checks passed", "private.txt"):
             assert rejected not in handover
-        assert len(model.requests) == 5 and len(result.settled_calls) == 3
-        assert not unexpected.exists()
-        assert [replay.response_id for replay in staged] == (["qualified-rewrite"] if complete else [])
-        assert ("passed_checks" in result.completion.unverified_claims) is not complete
+        assert len(model.requests) == 4 and len(result.settled_calls) == 3
+        assert not staged
+        assert result.completion.unverified_claims == ("passed_checks",)
         projected = ToolResultPaths().messages([{"role": "assistant", "content": handover}])
         assert str(project) not in projected[0]["content"]
     finally:
@@ -405,18 +384,12 @@ def test_runtime_preserves_a_recorded_test_pass_after_writing_the_delivery_repor
     (project / "test_sample.py").write_text(
         "import unittest\nclass Example(unittest.TestCase):\n    def test_example(self):\n        self.assertEqual(2, 1 + 1)\n")
     report = project / "delivery.md"
-    answer = "Created the delivery report. Earlier in this run, the test command passed."
-
-    def correct(messages):
-        assert "Earlier in this run, the test command passed." in messages[-1]["content"]
-        return ModelResponse.text(answer)
 
     model = Replay([
         call("project.verify", {"project_path": str(project), "executable": sys.executable,
             "arguments": ["-B", "-m", "unittest", "discover", "-s", str(project)], "kind": "test"}, "test-run"),
         call("filesystem.write_text", {"path": str(report), "text": "Delivery contents"}, "delivery-report"),
         ModelResponse.text("Created the delivery report. Tests passed."),
-        correct,
     ])
     policy = HostAccessPolicy.full_local(application_root=app, user_home=tmp_path, acknowledged=True)
     runtime = build_agent_runtime(model,
@@ -428,44 +401,44 @@ def test_runtime_preserves_a_recorded_test_pass_after_writing_the_delivery_repor
         result = runtime.run([{"role": "user", "content": "Run the software tests and then write a delivery report."}],
             session_id="completion-probe", turn_id="turn-1", portable_root=app,
             allowed_read_roots=(project,), host_access_policy=policy)
-        assert result.status == AgentRunStatus.COMPLETED
-        assert result.assistant_text.startswith(answer + "\n\n") and str(report) in result.assistant_text
-        assert not result.completion.unverified_claims
-        assert len(result.settled_calls) == 2 and len(model.requests) == 4
+        assert result.status == AgentRunStatus.INCOMPLETE
+        assert "Earlier in this run, the test command passed." in result.partial_text
+        assert str(report) in result.partial_text
+        assert result.completion.unverified_claims == ("completed_tests",)
+        assert len(result.settled_calls) == 2 and len(model.requests) == 3
         assert result.settled_calls[0].result.output["exit_code"] == 0
         assert result.settled_calls[0].result.output["owned_processes_released"]
         assert report.read_text() == "Delivery contents"
         saved = json.loads(next((app / "state/runs_v2").glob("*.json")).read_text())
-        assert saved["state"] == "completed"
+        assert saved["state"] == "stopped"
     finally:
         runtime.shutdown()
 
 
-@pytest.mark.parametrize("passed,claim,correction", [
+@pytest.mark.parametrize("passed,claim,qualified", [
     (True, "Tests passed.", None),
     (False, "Tests passed.", None),
     (True, "Checks passed.", None),
     (False, "Checks passed.", None),
     (False, "Checks passed.", "Checks completed. The test command returned a nonzero exit code."),
 ])
-def test_real_test_demo_and_failed_probe_finish_using_actual_receipts(tmp_path, passed, claim, correction):
+def test_real_test_demo_and_failed_probe_finish_using_actual_receipts(tmp_path, passed, claim, qualified):
     app, project = tmp_path / "application", tmp_path / "project"
     app.mkdir(); project.mkdir()
-    (project / "test_sample.py").write_text("def test_sample():\n    assert " + str(passed) + "\n")
+    (project / "test_sample.py").write_text(
+        "import unittest\nclass TestProbe(unittest.TestCase):\n"
+        "    def test_sample(self):\n        self.assertTrue(" + str(passed) + ")\n")
     (project / "orsi_demo.py").write_text("print('simulated demo')\n")
     def quote(value):
         return "'" + str(value).replace("'", "''") + "'"
     python = "& " + quote(sys.executable) + " -B"
-    commands = [python + " -m pytest -q -p no:cacheprovider --basetemp="
-                + quote(project / "test-temp") + " test_sample.py",
+    commands = [python + " -m unittest discover -s " + quote(project) + " -p test_sample.py",
                 python + " " + quote(project / "orsi_demo.py"),
                 "Get-Item -LiteralPath " + quote(project / "missing-location")]
-    answer = claim + " The simulated demo ran. The separate location probe could not open its target."
+    answer = (qualified or claim) + " The simulated demo ran. The separate location probe could not open its target."
     responses = [call("shell.run", {"workdir": str(project), "command": command}, "command-" + str(index))
                  for index, command in enumerate(commands)]
     responses.append(ModelResponse.text(answer))
-    if not passed:
-        responses.append(ModelResponse.text(correction or answer))
     model = Replay(responses)
     policy = HostAccessPolicy.full_local(application_root=app, user_home=tmp_path, acknowledged=True)
     runtime = build_agent_runtime(model,
@@ -481,18 +454,15 @@ def test_real_test_demo_and_failed_probe_finish_using_actual_receipts(tmp_path, 
         assert result.settled_calls[1].result.output["command_succeeded"] is True
         assert result.settled_calls[2].result.output["command_succeeded"] is False
         assert all(item.result.output["owned_processes_released"] for item in result.settled_calls)
-        expected_answer = answer if passed else correction
+        expected_answer = answer if passed or qualified else None
         assert result.status == (AgentRunStatus.COMPLETED if expected_answer else AgentRunStatus.INCOMPLETE)
-        if not passed and correction:
-            assert result.assistant_text.startswith(correction + "\n\n**Verification limits**")
-        else:
-            assert result.assistant_text == expected_answer
+        assert result.assistant_text == expected_answer
         assert result.completion.unverified_claims == (() if expected_answer else (
             "completed_tests" if claim == "Tests passed." else "passed_checks",))
         if expected_answer is None:
             assert "Recorded verification command exits: 0 zero, 1 nonzero." in result.partial_text
             assert "simulated demo" not in result.partial_text and str(project) not in result.partial_text
-        assert result.model_requests == (4 if passed else 5)
+        assert result.model_requests == 4
         records = list((app / "state/runs_v2").glob("*.json"))
         assert len(records) == 1
         saved = json.loads(records[0].read_text())

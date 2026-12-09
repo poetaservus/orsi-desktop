@@ -706,6 +706,8 @@ def test_live_remains_responsive_during_delegated_work_and_reconnects(live_windo
 
 
 def test_live_matches_a_late_second_request_and_runs_it_after_the_first(live_window, monkeypatch):
+    from app.conversation.store import ConversationStore
+
     finish_first, release = Event(), Event()
     first_request = "Read answer.txt and tell me what it says."
     second_request = "When the first task finishes, check answer.txt again and tell me its contents."
@@ -762,10 +764,15 @@ def test_live_matches_a_late_second_request_and_runs_it_after_the_first(live_win
 
         release.set()
         wait_for(lambda: len(voice.tasks.recent()) == 2 and window.thread is None)
-        assert all(task.state == TaskState.COMPLETED for task in voice.tasks.recent())
+        completed = voice.tasks.recent()
+        assert all(task.state == TaskState.COMPLETED for task in completed)
+        assert voice.settle(completed[0].id, AgentRunStatus.INTERNAL_FAILURE, error=True) is None
+        assert voice.tasks.recent() == completed
         assert len(model.requests) == 4
-        assert [item["content"] for item in window.service.store.messages() if item["role"] == "user"] == [
-            first_request, second_request]
+        history = ConversationStore(window.service.store.path)
+        assert [item["role"] for item in history.messages()] == ["user", "assistant", "user", "assistant"]
+        assert [item["content"] for item in history.messages() if item["role"] == "user"] == [first_request, second_request]
+        assert [turn.outcome.status for turn in history.turns()] == [AgentRunStatus.COMPLETED] * 2
         delegate(wire, "Why?", name="after-tasks", time=12_000)
         tick(0.5)
         assert window.thread is None and not voice.tasks.pending()
