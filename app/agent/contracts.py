@@ -35,6 +35,7 @@ class AgentRunStatus(StrEnum):
     TRANSCRIPT_LIMIT = "transcript_limit"
     CONTEXT_LIMIT = "context_limit"
     MODEL_UNAVAILABLE = "model_unavailable"
+    ACTION_OUTCOME_UNKNOWN = "action_outcome_unknown"
     INTERNAL_FAILURE = "internal_failure"
 
 
@@ -105,6 +106,7 @@ class AgentRunResult(BaseModel):
     office_failure: OfficeFailure | None = None
 
     status: AgentRunStatus
+    run_receipt_unavailable: bool = False
     # Absent in historical outcomes and when execution stops before final settlement.
     fulfillment: Literal["verified_delivery", "unfinished", "unknown"] | None = None
     assistant_text: str | None = Field(default=None, min_length=1, max_length=1_000_000)

@@ -159,6 +159,8 @@ def select_earlier_workspace_exchange(
 def _settled_partial_text(outcome):
     if outcome.fulfillment == "unfinished" and outcome.partial_text is not None:
         return f"Task unfinished. {outcome.message}\n\n{outcome.partial_text}"
+    if outcome.status == AgentRunStatus.ACTION_OUTCOME_UNKNOWN and outcome.partial_text is not None:
+        return f"{outcome.message}\n\n{outcome.partial_text}"
     return outcome.partial_text
 
 
@@ -1164,6 +1166,9 @@ class ConversationService:
                                       status_message=result.message)
             raise IncompleteResponseError(result.message or "The response is incomplete.",
                 result.completion, history=result.completion_history)
+        if result.status == AgentRunStatus.ACTION_OUTCOME_UNKNOWN:
+            return CompletionText(_settled_partial_text(result) or result.message, result.completion,
+                                  result.completion_history)
         if result.status in {AgentRunStatus.STEP_LIMIT, AgentRunStatus.MODEL_REQUEST_LIMIT,
                              AgentRunStatus.CAPABILITY_CALL_LIMIT, AgentRunStatus.TIMED_OUT} and result.partial_text is not None:
             return CompletionText(result.partial_text, result.completion, result.completion_history,
@@ -1198,6 +1203,8 @@ class ConversationService:
         if grounded_answer is not None:
             answer = grounded_answer
             self._question_projection_allowed = False  # Literal source display is never an interview.
+        if result.run_receipt_unavailable:
+            answer += "\n\nThe separate run receipt could not be saved."
         return CompletionText(answer, result.completion, result.completion_history)
 
     def set_approval_requester(self, requester) -> None:

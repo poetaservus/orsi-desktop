@@ -12,6 +12,7 @@ from app.agent.contracts import AgentRunResult, AgentRunStatus
 from app.agent.bootstrap import build_agent_runtime
 from app.conversation.orchestrator import ConversationService
 from app.conversation.store import ConversationStore
+from app.inference.request_report import request_report
 from app.orchestration.store import RunStateUnavailable, command_identity
 from app.runtime.semantic_progress import ProgressPhase
 from app.security.host_access import HostAccessPolicy
@@ -23,13 +24,83 @@ from tests.test_openai_streaming import Stream, encode, events, make_engine, str
 from tests.test_openai_tools import function
 
 
-@pytest.mark.parametrize(("tool_count", "verified"), [(0, False), (104, False), (104, True)],
-                         ids=["unsupported", "long-unsupported", "long-recovered"])
+def test_completed_provider_call_with_uncertain_action_has_separate_turn_status(make_engine, tmp_path, monkeypatch):
+    """The last of 24 completed HTTP requests contains an action with no valid result."""
+    app = QApplication.instance() or QApplication([])
+    application = tmp_path / "application"
+    application.mkdir()
+    path = tmp_path / "receipt.txt"
+    path.write_text("before", encoding="utf-8")
+    requests, executions = [], []
+
+    def handle(request):
+        requests.append(request)
+        index = len(requests)
+        if index <= 23:
+            capability, arguments = "filesystem.stat", {"path": str(path)}
+        else:
+            assert index == 24, "An uncertain action must never trigger another request."
+            capability = "filesystem.write_text"
+            arguments = {"path": str(path), "text": "after", "reversal_reason": None, "repair_diagnosis": None}
+        definition = definitions[capability]
+        payload = response(id=f"resp_{index}", output=[function(definition, arguments, call_id=f"call_{index}")])
+        return streaming_response(Stream(events(payload)))
+
+    engine = make_engine(handle)
+    policy = HostAccessPolicy.full_local(application_root=application, user_home=tmp_path, acknowledged=True)
+    runtime = build_agent_runtime(engine, config=AgentFeatureConfig(
+        filesystem_stat_enabled=True, filesystem_write_text_enabled=True, full_local_read_enabled=True),
+        portable_root=application, state_directory=application / "state", host_access_policy=policy)
+    definitions = {definition.name: definition for definition in runtime.registry.model_definitions()}
+    runtime.set_approval_requester(lambda record: runtime.resolve_approval(record.approval_id, True))
+    capability = runtime.registry.resolve("filesystem.write_text")
+    execute = capability.execute
+
+    def lose_receipt(arguments, context):
+        executions.append(execute(arguments, context))
+        return None
+
+    monkeypatch.setattr(capability, "execute", lose_receipt)
+    service = ConversationService(engine, ConversationStore(tmp_path / "chat.json"), agent_runtime=runtime,
+        portable_root=application, allowed_read_roots=(tmp_path,), host_access_policy=policy)
+    service.select_directory(tmp_path)
+    worker = ConversationWorker(service, "Inspect receipt.txt and update it.")
+    previews, replies, errors = [], [], []
+    worker.text_updated.connect(previews.append)
+    worker.finished.connect(replies.append)
+    worker.failed.connect(errors.append)
+    try:
+        worker.run()
+        worker.run()
+        app.processEvents()
+        turn, = ConversationStore(service.store.path).turns()
+        report = json.loads(request_report(turn.outcome.completion, turn.outcome.completion_history))
+        last = report["requests"][-1]
+        assert len(requests) == report["recorded_requests"] == 24 and len(executions) == 1
+        assert path.read_text(encoding="utf-8") == "after"
+        assert last["outcome"] == "completed" and last["finish_reason"] == "stop"
+        assert last["observed_function_call"] is True and last["terminal_reason"] == "none"
+        assert last["failure_reason"] is last["local_stop_reason"] is None and last["unverified_claims"] == []
+        assert report["final"] == last
+        assert report["turn"]["local_stop_reason"] == "action_outcome_unknown"
+        assert turn.outcome.status.value == worker.status.value == "action_outcome_unknown"
+        assert len(turn.settled_calls) == 24 and all(item.result.success for item in turn.settled_calls[:-1])
+        assert turn.settled_calls[-1].result.error.code.value == "outcome_unknown"
+        assert not previews and len(replies) + len(errors) == 1
+        assistant, = [item for item in service.store.visible_messages() if item.role == "assistant"]
+        assert "Review the target before any retry" in assistant.content
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize(("tool_count", "verified"), [(0, False), (23, True), (104, False), (104, True)],
+                         ids=["unsupported", "24-requests", "long-unsupported", "long-recovered"])
 def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count, verified):
     app = QApplication.instance() or QApplication([])
     requests, streams = [], []
-    proposal = "The first file was missing. I inspected the remaining files." if verified else (
-        "Tests completed. All checks passed.")
+    recovered = verified and tool_count > 23
+    proposal = ("The first file was missing. I inspected the remaining files." if recovered else
+                "I inspected all the files." if verified else "Tests completed. All checks passed.")
 
     def handle(request):
         index = len(requests)
@@ -48,7 +119,7 @@ def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count, ve
         streams.append(stream)
         return streaming_response(stream)
 
-    for index in range(1 if verified else 0, tool_count):
+    for index in range(int(recovered), tool_count):
         (tmp_path / f"file-{index}.txt").write_text("synthetic fixture", encoding="utf-8")
     engine = make_engine(handle)
     policy = HostAccessPolicy.full_local(application_root=tmp_path, user_home=tmp_path, acknowledged=True)
@@ -82,7 +153,7 @@ def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count, ve
             assert "**Verification limits**" in answer
         reopened = ConversationStore(service.store.path)
         turn, = reopened.turns()
-        expected_status = AgentRunStatus.COMPLETED if verified else AgentRunStatus.INCOMPLETE
+        expected_status = AgentRunStatus.COMPLETED
         assert turn.outcome.status == worker.status == service.turn_status == expected_status
         receipt, settled = runtime.retained_turn(service.store.session_id, turn.turn_id)
         assert receipt.status == expected_status and receipt.model_requests == tool_count + 1
@@ -101,11 +172,11 @@ def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count, ve
             run_store.close()
         assert len(settled) == tool_count
         assert len(turn.settled_calls) == tool_count
-        assert sum(not call.result.success for call in turn.settled_calls) == int(verified)
+        assert sum(not call.result.success for call in turn.settled_calls) == int(recovered)
         expected_claims = set() if verified else {"completed_tests", "passed_checks"}
         assert set(turn.outcome.completion.unverified_claims) == expected_claims
         published, = [item for item in reopened.visible_messages() if item.role == "assistant"]
-        assert published.stopped is not verified and published.content == answer
+        assert not published.stopped and published.content == answer
     finally:
         service.shutdown()
         app.processEvents()
@@ -201,4 +272,80 @@ def test_post_commit_diagnostic_failure_cannot_change_delivery(make_engine, tmp_
         assert [msg.content for msg in restored.visible_messages() if msg.role == "assistant"] == ["Reply 1.", "Reply 2."]
         assert len(requests) == 2
     finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("iteration", range(3))
+def test_desktop_multi_tool_completion_and_reopened_history(tmp_path, iteration):
+    """Drive the real desktop, approvals, files and Windows process with a scripted provider."""
+    import os
+    from PySide6.QtTest import QTest
+    from app.inference.protocol import ModelResponse
+    from app.ui.main_window import MainWindow
+    from tests.test_t3_orchestration import Replay, call
+
+    if os.name != "nt":
+        pytest.skip("This workflow uses the Windows shell.")
+    app = QApplication.instance() or QApplication([])
+    application, project = tmp_path / "application", tmp_path / "project"
+    application.mkdir()
+    project.mkdir()
+    path = project / "probe.txt"
+    final = f"The file contains verified-{iteration}."
+    followup = "The next desktop message completed."
+    model = Replay([
+        call("filesystem.write_text", {"path": str(path), "text": "before"}, "write"),
+        call("filesystem.edit_text", {"path": str(path), "old_text": "before", "new_text": f"verified-{iteration}"}, "edit"),
+        call("shell.run", {"command": "type probe.txt", "workdir": str(project), "shell": "cmd"}, "command"),
+        call("filesystem.read_text", {"path": str(path)}, "verify"),
+        ModelResponse.text(final), ModelResponse.text(followup),
+    ])
+    policy = HostAccessPolicy.full_local(application_root=application, user_home=tmp_path, acknowledged=True)
+    runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True,
+        filesystem_write_text_enabled=True, filesystem_edit_text_enabled=True, filesystem_read_text_enabled=True,
+        shell_run_enabled=True, full_local_read_enabled=True),
+        portable_root=application, state_directory=application / "state", host_access_policy=policy)
+    service = ConversationService(model, ConversationStore(application / "state" / "chat.json"),
+        agent_runtime=runtime, portable_root=application, allowed_read_roots=(project,), host_access_policy=policy)
+    service.select_directory(project)
+    window = MainWindow(service, "completion fixture")
+    window.show()
+    app.processEvents()
+    try:
+        QTest.keyClicks(window.input, "Create and edit the fixture, run its command, and verify the output.")
+        assert window.submit()
+        previews, delivered = [], []
+        window.worker.text_updated.connect(previews.append)
+        window.worker.finished.connect(delivered.append)
+        for expected in ("filesystem.write_text", "filesystem.edit_text", "shell.run"):
+            wait_for(lambda: window._approval_panel is not None)
+            panel = window._approval_panel
+            assert panel._record.capability == expected
+            panel.finish(True)
+        wait_for(lambda: window.thread is None)
+        assert delivered == [final] and not previews
+        assert len(model.requests) == 5 and path.read_text(encoding="utf-8") == f"verified-{iteration}"
+        turn, = service.store.turns()
+        assert turn.outcome.status == AgentRunStatus.COMPLETED
+        assert len(turn.settled_calls) == 4 and all(item.result.success for item in turn.settled_calls)
+        shell = turn.settled_calls[2].result.output
+        assert shell["exit_code"] == 0 and f"verified-{iteration}" in shell["output"]
+
+        QTest.keyClicks(window.input, "Read the fixture again and acknowledge this follow-up.")
+        assert window.submit()
+        wait_for(lambda: window.thread is None)
+        assert len(model.requests) == 6 and service.turn_status == AgentRunStatus.COMPLETED
+        session_id = service.store.session_id
+        window.create_new_session()
+        wait_for(lambda: window.thread is None and window._view_session_id != session_id)
+        window._open_conversation(session_id)
+        wait_for(lambda: window.thread is None and window._view_session_id == session_id)
+        assert len(model.requests) == 6
+        rendered = [str(message._content) for message in window.chat._messages]
+        assert rendered.count(final) == rendered.count(followup) == 1
+        reopened = ConversationStore(service.store.path)
+        assert [msg.content for msg in reopened.visible_messages() if msg.role == "assistant"] == [final, followup]
+    finally:
+        window.close()
+        app.processEvents()
         service.shutdown()

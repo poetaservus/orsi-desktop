@@ -93,7 +93,7 @@ class CompletionMetadata(BaseModel):
     # A runtime recovery stop is separate from a provider response failure.
     local_stop_reason: Literal[
         "repeated_call", "semantic_correction_limit", "incomplete", "cancelled", "timed_out",
-        "step_limit", "capability_call_limit", "protocol_failure_limit", "model_request_limit",
+        "step_limit", "capability_call_limit", "protocol_failure_limit", "model_request_limit", "action_outcome_unknown",
         "approval_required", "transcript_limit", "context_limit", "model_unavailable", "internal_failure",
     ] | None = None
     # Missing in older histories: absence is not proof a function call existed.
@@ -121,7 +121,8 @@ class CompletionMetadata(BaseModel):
 
     @property
     def incomplete(self) -> bool:
-        return self.interrupted or self.finish_reason in {"length", "content_filter", "cancelled", "error"}
+        return (self.local_stop_reason is not None or self.interrupted
+                or self.finish_reason in {"length", "content_filter", "cancelled", "error"})
 
     @classmethod
     def from_payload(cls, payload: Any):

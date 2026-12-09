@@ -98,14 +98,14 @@ def test_restart_reconciles_verified_path_receipts(recovery_app, monkeypatch, st
     messages = [{"role": "user", "content": "Find and read the project input."}]
     with monkeypatch.context() as patch:
         if style in {"legacy_alias", "unmatched_digest"}:
-            start = RunStore.start_tool
+            start = RunStore.start_tools
 
-            def start_old_format(store, capability, digest, execution_digest=None):
-                if capability == "filesystem.read_text":
-                    digest = call_fingerprint(read(source).capability_calls[0]) if style == "legacy_alias" else "0" * 64
-                return start(store, capability, digest)  # The legacy node has a single digest.
+            def start_old_format(store, calls, **options):
+                digest = call_fingerprint(read(source).capability_calls[0]) if style == "legacy_alias" else "0" * 64
+                return start(store, tuple((identity[0], digest) if identity[0] == "filesystem.read_text"
+                                          else identity for identity in calls), **options)
 
-            patch.setattr(RunStore, "start_tool", start_old_format)
+            patch.setattr(RunStore, "start_tools", start_old_format)
         stop_after_tool(patch, "filesystem.read_text")
         with pytest.raises(InterruptedProcess):
             runtime.run(messages, **args)
@@ -210,10 +210,10 @@ def test_explicit_delivery_scope(user_text, paths):
 def test_bare_final_cannot_complete_when_expected_files_lack_evidence(recovery_app):
     make, args, source = recovery_app
     report = source.parent / "report.txt"
-    runtime, model = make([lookup(source), ModelResponse.text("Done."), ModelResponse.text("Done.")])
+    runtime, model = make([lookup(source), ModelResponse.text("Done.")])
     outcome = runtime.run([{"role": "user", "content": f"Find the source and create a report at {report}."}], **args)
     assert outcome.status == AgentRunStatus.INCOMPLETE and outcome.assistant_text is None
-    assert len(model.requests) == 3 and len(outcome.settled_calls) == 1
+    assert len(model.requests) == 2 and len(outcome.settled_calls) == 1
     assert outcome.completion.unverified_claims == ("required_output_files",)
     assert "report.txt" in outcome.partial_text and not report.exists()
     from app.inference.request_report import request_evidence

@@ -18,7 +18,6 @@ from threading import RLock
 from typing import Any, Iterable
 from uuid import uuid4
 
-from app.agent.task_completion import completion_review_schema
 from app.inference.cloud_errors import CLOUD_ACCESS_DENIED, CLOUD_INPUT_BLOCKED, CloudErrorCode, CloudInferenceError
 from app.inference.completion import CompletionMetadata, CompletionText, IncompleteResponseError, TokenUsage, ResponseFailureReason
 from app.inference.engine import InferenceEngine, InferenceUnavailable
@@ -668,8 +667,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
 
     def _request(self, inputs: list[dict], *, tools: list[dict] | None = None,
                  attachment_estimate: int | None = None, count_only: bool = False,
-                 image_generation: bool = False, tool_choice: str = "auto",
-                 text_format: dict | None = None, request_phase: str | None = None,
+                 image_generation: bool = False, request_phase: str | None = None,
                  source_messages=None) -> dict:
         with self._lock:
             self._ensure_open()
@@ -721,9 +719,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             body["temperature"] = profile.temperature
         if tools is not None:
             from app.inference.tool_generation import recovery_level
-            body.update(tools=tools, tool_choice=tool_choice, parallel_tool_calls=not bool(recovery_level()))
-        if text_format is not None and contract.structured_output:
-            body["text"] = {"format": text_format}
+            body.update(tools=tools, tool_choice="auto", parallel_tool_calls=not bool(recovery_level()))
         if image_generation:
             body["tool_choice"] = {"type": "image_generation"}
             body["max_output_tokens"] = min(profile.max_output_tokens, 4096)
@@ -756,8 +752,6 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         if estimated_input is None:
             estimated_input = (estimate_input_tokens(inputs) if attachment_estimate is None else attachment_estimate)
             estimated_input += estimate_schema_tokens(tools)
-            if "text" in body:
-                estimated_input += estimate_schema_tokens([text_format])
         if attachment_estimate is None and estimated_input + 256 > profile.max_input_tokens:
             raise _provider_error(None, "context_length_exceeded")
         cache_scope = turn_id or self._prompt_cache_namespace
@@ -1207,17 +1201,11 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
 
     def respond_with_capabilities(self, messages: list[dict[str, str]],
                                   capabilities: Iterable[ModelCapabilityDefinition]) -> ModelResponse:
-        return self._capability_response(messages, capabilities)
-
-    def review_completion(self, messages, capabilities) -> ModelResponse:
-        return self._capability_response(messages, capabilities, reviewing=True)
-
-    def _capability_response(self, messages, capabilities, *, reviewing=False) -> ModelResponse:
         from app.security.tool_result_paths import ToolResultPaths
         messages = ToolResultPaths().messages(messages)
         definitions = model_capability_definitions(capabilities, require_nonempty=True)
         from app.inference.tool_generation import recovery_level, bounded_definitions, bounded_calls_fit, keeps_argument_rejections
-        level = recovery_level() if not reviewing else 0
+        level = recovery_level()
         tools = responses_function_tools(bounded_definitions(definitions, level))
         # Settled history is validated with the original schema, never narrowed
         # retroactively by the current generation-only bounds.
@@ -1227,22 +1215,14 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         if has_image_inputs(messages):
             estimate = self.count_image_message_tokens(messages)
         previous_ids = {item["call_id"] for item in inputs if item.get("type") == "function_call"}
-        # Keep definitions for validating/replaying settled calls, while preventing
-        # assessment from initiating another filesystem/verification tool chain.
-        options = {"tool_choice": "none", "request_phase": "completion_review"} if reviewing else {}
-        if reviewing:
-            options["text_format"] = {"type": "json_schema", "name": "completion_review", "strict": True,
-                                      "schema": completion_review_schema(messages)}
         try:
-            payload = (self._request(inputs, tools=tools, source_messages=messages, **options) if estimate is None else
-                       self._request(inputs, tools=tools, attachment_estimate=estimate,
-                                     source_messages=messages, **options))
+            payload = self._request(inputs, tools=tools, attachment_estimate=estimate, source_messages=messages)
         except IncompleteResponseError as exc:
             return ModelResponse.failure(ModelProtocolFailureCode.STREAM_INTERRUPTED,
                 "The OpenAI stream ended before a validated terminal response.").model_copy(
                     update={"completion": exc.completion, "partial_text": exc.partial_text})
         result = normalize_tool_response(payload, definitions, previous_ids=previous_ids,
-                                         keep_argument_rejections=keeps_argument_rejections() and not reviewing and not level)
+                                         keep_argument_rejections=keeps_argument_rejections() and not level)
         if (level and not result.completion.incomplete and result.capability_calls
                 and not bounded_calls_fit(result.capability_calls, level)):
             return ModelResponse.failure(ModelProtocolFailureCode.RECOVERY_BOUNDS_EXCEEDED,

@@ -212,9 +212,9 @@ def test_unsupported_completion_retains_a_truthful_partial_tool_report(tmp_path,
         result = runtime.run([{"role": "user", "content": "Try Git, Python and browser inspection. Report the results."}],
             session_id="completion-partial", turn_id="turn-1", portable_root=app,
             allowed_read_roots=(tmp_path,), host_access_policy=policy)
-        assert result.status == AgentRunStatus.INCOMPLETE
-        assert "**Verification limits**" in result.partial_text
-        assert "All checks passed" not in result.partial_text
+        assert result.status == AgentRunStatus.COMPLETED
+        assert "**Verification limits**" in result.assistant_text
+        assert "All checks passed" not in result.assistant_text
         assert len(result.settled_calls) == 3 and len(model.requests) == 4
         assert result.completion.unverified_claims == ("passed_checks",)
     finally:
@@ -274,8 +274,8 @@ def test_rate_limited_task_hands_over_its_launcher_in_the_original_turn(tmp_path
         result = runtime.run([{"role": "user", "content": "Prepare the application and report how to launch it and what was verified."}],
             session_id="rate-limited-handover", turn_id="turn-1", portable_root=app,
             allowed_read_roots=(project,), host_access_policy=policy, response_observer=lambda _, replay: staged.append(replay))
-        assert result.status == AgentRunStatus.INCOMPLETE, result.message
-        handover = result.partial_text
+        assert result.status == AgentRunStatus.COMPLETED, result.message
+        handover = result.assistant_text
         assert str(launcher) in handover and "double-click" in handover
         assert "GitHub API" in handover and "rate limit" in handover.replace("rate-limited", "rate limit")
         assert "**Verification limits**" in handover
@@ -401,16 +401,16 @@ def test_runtime_preserves_a_recorded_test_pass_after_writing_the_delivery_repor
         result = runtime.run([{"role": "user", "content": "Run the software tests and then write a delivery report."}],
             session_id="completion-probe", turn_id="turn-1", portable_root=app,
             allowed_read_roots=(project,), host_access_policy=policy)
-        assert result.status == AgentRunStatus.INCOMPLETE
-        assert "Earlier in this run, the test command passed." in result.partial_text
-        assert str(report) in result.partial_text
+        assert result.status == AgentRunStatus.COMPLETED
+        assert "Earlier in this run, the test command passed." in result.assistant_text
+        assert str(report) in result.assistant_text
         assert result.completion.unverified_claims == ("completed_tests",)
         assert len(result.settled_calls) == 2 and len(model.requests) == 3
         assert result.settled_calls[0].result.output["exit_code"] == 0
         assert result.settled_calls[0].result.output["owned_processes_released"]
         assert report.read_text() == "Delivery contents"
         saved = json.loads(next((app / "state/runs_v2").glob("*.json")).read_text())
-        assert saved["state"] == "stopped"
+        assert saved["state"] == "completed"
     finally:
         runtime.shutdown()
 
@@ -455,18 +455,19 @@ def test_real_test_demo_and_failed_probe_finish_using_actual_receipts(tmp_path, 
         assert result.settled_calls[2].result.output["command_succeeded"] is False
         assert all(item.result.output["owned_processes_released"] for item in result.settled_calls)
         expected_answer = answer if passed or qualified else None
-        assert result.status == (AgentRunStatus.COMPLETED if expected_answer else AgentRunStatus.INCOMPLETE)
-        assert result.assistant_text == expected_answer
+        assert result.status == AgentRunStatus.COMPLETED
+        if expected_answer:
+            assert result.assistant_text == expected_answer
         assert result.completion.unverified_claims == (() if expected_answer else (
             "completed_tests" if claim == "Tests passed." else "passed_checks",))
         if expected_answer is None:
-            assert "Recorded verification command exits: 0 zero, 1 nonzero." in result.partial_text
-            assert "simulated demo" not in result.partial_text and str(project) not in result.partial_text
+            assert "Recorded verification command exits: 0 zero, 1 nonzero." in result.assistant_text
+            assert "simulated demo" not in result.assistant_text and str(project) not in result.assistant_text
         assert result.model_requests == 4
         records = list((app / "state/runs_v2").glob("*.json"))
         assert len(records) == 1
         saved = json.loads(records[0].read_text())
-        assert saved["state"] == ("completed" if expected_answer else "stopped")
-        assert saved["result"]["partial_text"] == result.partial_text
+        assert saved["state"] == "completed"
+        assert saved["result"]["assistant_text"] == result.assistant_text
     finally:
         runtime.shutdown()

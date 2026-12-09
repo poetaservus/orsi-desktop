@@ -340,32 +340,26 @@ def test_completion_check_cannot_trigger_write_approval(tmp_path, make_service):
 
 
 @pytest.mark.parametrize("mode", ["local", "cloud"])
-def test_rejected_review_tool_preserves_candidate_until_assessed(tmp_path, mode):
-    """Reject review tools without losing the candidate or restarting its review."""
+def test_final_answer_ends_the_run_without_requesting_a_review_tool(tmp_path, mode):
     from tests.test_agent_runtime import build_runtime, capability_call
     from tests.test_openai_replay import evidence, message
     answer = ModelResponse.text("The requested project summary.").model_copy(update={
         "openai_response": evidence([message("The requested project summary.")], identity="resp-answer")})
-    assessment = review().model_copy(update={
-        "openai_response": evidence([message(review().assistant_text)], identity="resp-review")})
     runtime, model, echo, _, _ = build_runtime(tmp_path,
-        [answer, capability_call(1), assessment])
+        [answer, capability_call(1)])
     model.auto_review = False
     model.mode = mode
-    retained, phases = [], []
+    retained = []
     try:
         result = runtime.run([{"role": "user", "content": "Summarize the project"}], session_id="session",
             turn_id="turn-1", portable_root=tmp_path, allowed_read_roots=(tmp_path,),
-            goal_request="Summarize the project", response_observer=lambda identity, replay: retained.append(replay),
-            completion_review_observer=phases.append)
+            goal_request="Summarize the project", response_observer=lambda identity, replay: retained.append(replay))
         assert result.status == AgentRunStatus.COMPLETED
         assert result.assistant_text == "The requested project summary."
-        assert result.model_requests == len(model.requests) == 3
-        assert result.completion_review.status == "ready"
+        assert result.model_requests == len(model.requests) == 1
+        assert result.completion_review is None
         assert echo.values == [] and result.capability_calls == 0 and result.settled_calls == ()
-        assert [failure.reason for failure in result.review_failures] == ['tool_proposal']
-        assert 'Assessment correction: Return the JSON assessment only' in model.requests[-1][-1]['content']
+        assert not result.review_failures
         assert [item.response_id for item in retained] == ["resp-answer"]
-        assert phases == [False, True, True]
     finally:
         runtime.shutdown()

@@ -162,10 +162,12 @@ def test_cloud_edit_batch_preserves_approval_and_returns_nonterminal_failures(ha
     else:
         if stop in {"denied", "stale"}:
             assert result.status == AgentRunStatus.COMPLETED and len(model.requests) == 2
+            assert len(result.settled_calls) == 3 and result.settled_calls[-1].result.is_undispatched_refusal
         else:
-            expected = AgentRunStatus.CANCELLED if stop == "cancelled" else AgentRunStatus.INTERNAL_FAILURE
+            expected = AgentRunStatus.CANCELLED if stop == "cancelled" else AgentRunStatus.ACTION_OUTCOME_UNKNOWN
             assert result.status == expected and len(model.requests) == 1
-        assert approved == paths[:2] and len(result.settled_calls) == 2
+            assert len(result.settled_calls) == 2
+        assert approved == paths[:2]
         assert result.settled_calls[0].result.success and paths[2].read_text() == "before"
         if stop == "denied":
             assert paths[1].read_text() == "before"
@@ -378,8 +380,12 @@ def test_storage_failure_after_tool_retains_settled_evidence(harness):
         raise RunStateUnavailable("The final receipt could not be saved.")
     store.finish=cannot_finish
     runtime._run_store_factory=lambda _:store
-    result=runtime.run([{"role":"user","content":"write"}],**run_arguments(app,project,policy))
-    assert result.status==AgentRunStatus.INTERNAL_FAILURE and result.completion.incomplete
+    arguments = run_arguments(app, project, policy)
+    messages = [{"role": "user", "content": "write"}]
+    result = runtime.run(messages, **arguments)
+    assert result.status == AgentRunStatus.COMPLETED and result.run_receipt_unavailable
+    assert result.assistant_text == "done" and not result.completion.incomplete
+    assert runtime.run(messages, **arguments) == result and len(model.requests) == 2
     assert len(result.settled_calls)==1 and (project/"answer.txt").read_text()=="written"
     assert runtime.last_host_failure=={"reason":"run_persistence"}
 
@@ -408,6 +414,42 @@ def test_uncertain_child_cannot_complete_parent(harness):
     store.settle_tool(node,failure_result(node,"filesystem.write_text",CapabilityFailure(
         code=CapabilityErrorCode.OUTCOME_UNKNOWN,message="Uncertain write.")))
     with pytest.raises(RunStateUnavailable):store.finish(done)
+
+
+def test_observed_function_call_does_not_make_final_text_unsettled(harness):
+    make, app, project, _, policy = harness
+    path = project / "answer.txt"
+    observed = CompletionMetadata(finish_reason="stop", observed_function_call=True)
+    _, runtime, model = make([
+        call("filesystem.stat", {"path": str(path)}),
+        ModelResponse.text("The file is available.").model_copy(update={"completion": observed}),
+    ])
+    result = runtime.run([{"role": "user", "content": "Inspect the file."}], **run_arguments(app, project, policy))
+    assert result.status == AgentRunStatus.COMPLETED and result.completion == observed
+    assert len(model.requests) == 2 and len(result.settled_calls) == 1
+
+
+def test_pending_and_dispatched_calls_are_visible_and_late_results_cannot_change_terminal_state():
+    from app.agent.contracts import AgentRunResult
+
+    store = RunStore()
+    store.begin(command_identity("session", "turn"))
+    first, second = store.start_tools((("filesystem.write_text", "a" * 64), ("filesystem.stat", "b" * 64)),
+        message_id="response-example", call_ids=("call-one", "call-two"), pending=True)
+    store.dispatch_tool(first)
+    assert store.outstanding_tool_ids == (first, second)
+    done = AgentRunResult(status=AgentRunStatus.COMPLETED, assistant_text="Done.",
+                          steps=1, capability_calls=2, protocol_failures=0)
+    with pytest.raises(RunStateUnavailable, match="Unsettled tool work"):
+        store.finish(done)
+    stopped = AgentRunResult(status=AgentRunStatus.CANCELLED, message="Cancelled.",
+                             steps=1, capability_calls=2, protocol_failures=0)
+    assert store.finish(stopped) == stopped
+    assert store.finish(done) == stopped
+    assert store.outstanding_tool_ids == (first,)
+    assert [node.state for node in store.record.nodes] == ["running", "stopped"]
+    with pytest.raises(RunStateUnavailable, match="terminal run"):
+        store.stop_tool(first)
 
 
 def test_actual_sdk_continuation_preserves_provider_items_and_returns_tool_result(tmp_path,monkeypatch):

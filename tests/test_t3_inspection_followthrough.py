@@ -95,10 +95,9 @@ def test_rejected_inspection_gets_one_followthrough_and_corrected_approval(inspe
     def finish(messages):
         assert base64.b64decode(image_messages(messages)[-1]["content"][-1]["image_url"]["url"].split(",", 1)[1]) == data
         return ModelResponse.text("The saved change and screenshot were checked.")
-    model.responses = iter([ModelResponse.calls((*write.capability_calls, *rejected.capability_calls)),
-        ModelResponse.text("The browser cannot be used."), correct, finish])
+    model.responses = iter([ModelResponse.calls((*write.capability_calls, *rejected.capability_calls)), correct, finish])
     result = run()
-    assert result.status == AgentRunStatus.COMPLETED and len(model.requests) == 4
+    assert result.status == AgentRunStatus.COMPLETED and len(model.requests) == 3
     assert len(executions) == 1 and len(approvals) == 2
     assert (project / "saved.txt").read_text() == "saved once"
     assert len([s for s in result.settled_calls if s.call.capability == "filesystem.write_text"]) == 1
@@ -176,23 +175,24 @@ def test_denial_is_not_a_recoverable_argument_error(inspector):
     assert len(approvals) == 1 and not executions and not result.delivered_visuals
 
 
-def test_followthrough_is_bounded_when_model_still_reports_a_blocker(inspector):
+def test_inspection_blocker_is_reported_without_requesting_another_answer(inspector):
     runtime, model, tool, args, run, *rest = inspector()
     model.responses = iter([call("project.inspect", {**args, "server_executable": "other-python"}),
-        ModelResponse.text("Cannot check."), ModelResponse.text("Preview remains unverified; the command could not be corrected.")])
+        ModelResponse.text("Cannot check.")])
     result = run()
-    assert result.status == AgentRunStatus.COMPLETED and len(model.requests) == 3
+    assert result.status == AgentRunStatus.COMPLETED and len(model.requests) == 2
+    assert result.assistant_text == "Cannot check."
     assert not result.delivered_visuals and len(result.settled_calls) == 1
 
 
-def test_followthrough_can_use_a_request_past_the_former_request_budget(inspector):
+def test_inspection_finishes_without_a_completion_followthrough(inspector):
     runtime, model, tool, args, run, *rest = inspector()
     runtime.limits = runtime.limits.model_copy(update={"cloud_max_steps": 2, "cloud_max_model_requests": 2})
     model.responses = iter([call("project.inspect", {**args, "server_executable": "other-python"}),
                             ModelResponse.text("Cannot check."), ModelResponse.text("Preview remains unverified.")])
     result = run()
-    assert result.status == AgentRunStatus.COMPLETED and result.model_requests == 3
-    assert len(model.requests) == 3 and not result.delivered_visuals
+    assert result.status == AgentRunStatus.COMPLETED and result.model_requests == 2
+    assert len(model.requests) == 2 and not result.delivered_visuals
 
 
 def test_portable_console_path_is_advertised_even_from_a_windowless_host(inspector, monkeypatch):

@@ -92,7 +92,7 @@ def aggregate_conversation(conversation, *, pricing=None):
         naturally_unfinished = status == "incomplete" and fulfillment == "unfinished"
         execution_completed = status == "completed" or naturally_unfinished
         bucket = ("completed" if status == "completed" else "interrupted" if status == "cancelled"
-                  else "unfinished" if naturally_unfinished
+                  else "unfinished" if naturally_unfinished or status == "action_outcome_unknown"
                   else "failed" if status in {"incomplete", "timed_out", "repeated_call", "protocol_failure_limit",
                       "semantic_correction_limit", "context_limit", "transcript_limit", "model_unavailable", "internal_failure"}
                   else "unfinished")

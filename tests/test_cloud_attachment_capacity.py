@@ -24,22 +24,18 @@ def luna_rate_config():
     return load_cloud_config().model_copy(update={"default_model": "gpt-6-luna", "rate_limits": limits()})
 
 
-def test_completion_review_count_includes_the_same_schema_as_generation(tmp_path, native_sdk):
-    from app.agent.goals import TaskGoal
-    from app.agent.task_completion import completion_review_message, parse_completion_review
+def test_attachment_count_includes_the_same_tool_schema_as_generation(tmp_path, native_sdk):
     from tests.test_cloud_inference import capability_definition
 
     engine, counts, generations, _ = native_sdk()
     service = ConversationService(engine, ConversationStore(tmp_path / 'chat.json'))
     ref = service.store.attachment_store.import_bytes(b'synthetic source', name='source.txt')
-    messages = [user(ref), {'role': 'assistant', 'content': 'Done'},
-                completion_review_message(TaskGoal(goal_id='turn-2', objective='Read source'), None)]
-    result = engine.review_completion(messages, (capability_definition(),))
-    assert parse_completion_review(result.assistant_text, 'turn-2').status == 'ready'
+    result = engine.respond_with_capabilities([user(ref)], (capability_definition(),))
+    assert result.assistant_text == 'Done'
     assert len(counts) == len(generations) == 1
-    assert counts[0]['text'] == generations[0]['text']
-    assert counts[0]['tool_choice'] == generations[0]['tool_choice'] == 'none'
-    assert counts[0]['text']['format']['schema']['properties']['goal_id']['enum'] == ['turn-2']
+    assert counts[0]['tools'] == generations[0]['tools']
+    assert counts[0]['tool_choice'] == generations[0]['tool_choice'] == 'auto'
+    assert 'text' not in counts[0] and 'text' not in generations[0]
 
 
 def test_large_source_uses_measured_content_before_admission(tmp_path, native_sdk):

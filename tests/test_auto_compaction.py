@@ -362,6 +362,29 @@ def test_uncommitted_or_uncovered_work_never_replays(setup, monkeypatch, stage):
     assert store.record.result is None
 
 
+def test_failed_final_receipt_cannot_regenerate_reply_after_restart(setup, monkeypatch):
+    make, _, project, _ = setup
+    path = project / "once.txt"
+    runtime, provider, args = make([call("filesystem.write_text", {"path": str(path), "text": "once"}, "write"),
+                                   ModelResponse.text("The file is ready.")])
+    messages = [{"role": "user", "content": "Write a synthetic note."}]
+
+    def fail_final_receipt(*args, **kwargs):
+        raise RunStateUnavailable("Synthetic terminal receipt failure.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RunStore, "finish", fail_final_receipt)
+        accepted = runtime.run(messages, **args)
+        assert accepted.status == AgentRunStatus.COMPLETED and accepted.run_receipt_unavailable
+        assert runtime.run(messages, **args) == accepted
+    assert len(provider.requests) == 2 and path.read_text() == "once"
+    restarted, later, _ = make([])
+    assert restarted.recoverable_context(args["session_id"], args["turn_id"]) is None
+    refused = restarted.run(messages, **args)
+    assert refused.status == AgentRunStatus.INCOMPLETE and not later.requests
+    assert path.read_text() == "once"
+
+
 def test_persistence_failure_does_not_adopt_candidate(setup, monkeypatch):
     make, _, _, _ = setup
     runtime, model, args = make([ModelResponse.text("never")])

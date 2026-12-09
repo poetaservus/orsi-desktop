@@ -100,8 +100,9 @@ def test_runtime_rejects_an_unsupported_claim_with_no_tool_errors(harness):
     _, runtime, model = make([ModelResponse.text(answer)])
     result = runtime.run([{"role": "user", "content": "Report the actual checks and limitations."}],
         **run_arguments(app, project, policy))
-    assert result.status == AgentRunStatus.INCOMPLETE
+    assert result.status == AgentRunStatus.COMPLETED
     assert result.completion.unverified_claims == ("completed_tests",)
+    assert answer not in result.assistant_text
     assert len(model.requests) == 1 and result.capability_calls == 0
 
 
@@ -115,12 +116,11 @@ def test_runtime_reports_unverified_completion_when_checks_have_no_receipt(harne
     result = runtime.run([{"role": "user", "content": "Report the actual checks and limitations."}],
         **run_arguments(app, project, policy))
 
-    assert result.status == AgentRunStatus.INCOMPLETE and result.assistant_text is None
-    assert "completed checks" in result.message
-    assert "No tool results were recorded for this turn." in result.partial_text
-    assert "check completion" in result.partial_text
+    assert result.status == AgentRunStatus.COMPLETED and result.fulfillment == "unknown"
+    assert "No tool results were recorded for this turn." in result.assistant_text
+    assert "check completion" in result.assistant_text
     assert len(model.requests) == 1 and result.capability_calls == 0
-    assert json.loads(request_report(result.completion))["final"]["unverified_claims"] == ["completed_checks"]
+    assert json.loads(request_report(result.completion))["turn"]["unverified_claims"] == ["completed_checks"]
     saved = json.loads(next((state / "runs_v2").glob("*.json")).read_text())
     assert saved["result"]["completion"]["unverified_claims"] == ["completed_checks"]
 
@@ -151,10 +151,10 @@ def test_unsupported_pass_claim_delivers_recorded_results_to_chat_and_saved_hist
 
     reopened = ConversationStore(service.store.path)
     turn = reopened.turns()[-1]
-    assert turn.outcome.status == AgentRunStatus.INCOMPLETE and turn.outcome.partial_text == answer
+    assert turn.outcome.status == AgentRunStatus.COMPLETED and turn.outcome.assistant_text == answer
     assert len(turn.settled_calls) == 1
     message = reopened.visible_messages()[-1]
-    assert message.stopped and message.content == answer
+    assert not message.stopped and message.content == answer
     chat = ChatView()
     try:
         chat.add_message("Agent", CompletionText(message.content, message.completion), message.stopped)

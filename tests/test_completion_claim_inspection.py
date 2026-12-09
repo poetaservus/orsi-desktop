@@ -105,10 +105,10 @@ def test_t3_accepts_only_claims_supported_by_realistic_inspection_receipts(inspe
         assert result.status == AgentRunStatus.COMPLETED, result.message
         assert result.assistant_text == final
     else:
-        assert result.status == AgentRunStatus.INCOMPLETE
-        assert "completed tests" in result.message
+        assert result.status == AgentRunStatus.COMPLETED
+        assert "test outcomes" in result.assistant_text
         report = json.loads(request_report(result.completion, result.completion_history))
-        assert report["final"]["unverified_claims"] == ["completed_tests"]
+        assert report["turn"]["unverified_claims"] == ["completed_tests"]
         assert str(project) not in json.dumps(report) and "grid.css" not in json.dumps(report)
         identity = command_identity("chat", "turn-1")
         reopened = runtime._run_store_factory(identity)
@@ -120,9 +120,9 @@ def test_t3_accepts_only_claims_supported_by_realistic_inspection_receipts(inspe
 
 
 def test_claim_diagnostics_are_allowlisted_and_legacy_metadata_has_no_claims():
-    assert json.loads(request_report(CompletionMetadata()))["final"]["unverified_claims"] == []
+    assert json.loads(request_report(CompletionMetadata()))["turn"]["unverified_claims"] == []
     forged = CompletionMetadata().model_copy(update={"unverified_claims":
         ("completed_inspection", "PRIVATE C:/secret/file sk-proj-secret", {"arguments": "private"})})
     report = request_report(forged)
-    assert json.loads(report)["final"]["unverified_claims"] == ["completed_inspection"]
+    assert json.loads(report)["turn"]["unverified_claims"] == ["completed_inspection"]
     assert "PRIVATE" not in report and "arguments" not in report and "sk-proj" not in report

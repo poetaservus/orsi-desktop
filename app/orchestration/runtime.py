@@ -31,7 +31,7 @@ from app.inference.tool_repair import StructuredCallDecodeError, decode_constrai
 from app.runtime.activity import report_activity
 from app.runtime.semantic_progress import NarrativeItem
 from app.runtime.cancellation import CancellationSource, CancellationToken, LinkedCancellationToken, TaskCancelled
-from app.orchestration.store import RunStore, RunStateUnavailable, command_identity
+from app.orchestration.store import RunStore, RunStateUnavailable, UnresolvedToolWork, command_identity
 from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
 from app.orchestration.inspection import INSPECTION_REPAIR_GUIDANCE, needs_inspection_repair
 from app.orchestration.completion_claims import unsupported_claims, completion_handover, recorded_results_summary
@@ -106,7 +106,7 @@ class AgentRuntime(ToolHost):
     def _unavailable(self, message):
         return AgentRunResult(status=AgentRunStatus.INCOMPLETE, message=message, steps=0,
             model_requests=0, capability_calls=0, protocol_failures=0, engine_schema=self.engine_schema,
-            completion=CompletionMetadata(finish_reason="agent_task_unfinished", interrupted=True, local_stop_reason="incomplete"))
+            completion=CompletionMetadata(local_stop_reason="incomplete"))
 
     def _read_run_store(self, session_id, turn_id):
         """Read atomic metadata without contending with the actual run's lease.
@@ -136,6 +136,9 @@ class AgentRuntime(ToolHost):
 
     def retained_turn(self, session_id, turn_id):
         """Read retained outcomes for history repair, without authorizing tool replay."""
+        cached = self._cached_results.get(command_identity(session_id, turn_id))
+        if cached is not None:
+            return cached, cached.settled_calls
         store = self._read_run_store(session_id, turn_id)
         if store is None:
             return None, ()
@@ -144,7 +147,7 @@ class AgentRuntime(ToolHost):
 
     def run(self, messages, *, session_id, turn_id, portable_root, allowed_read_roots=(), host_access_policy=None,
             cancellation=None, settled_observer=None, settled_batch_observer=None, response_observer=None, continuation_guard=None,
-            capability_names=None, activity_observer=None, completion_review_observer=None,
+            capability_names=None, activity_observer=None,
             commentary_observer=None, goal_request=None, context_observer=None, retain_settled_evidence=False):
         if self._closed.is_set():
             return self._unavailable("The task runtime is closed.")
@@ -178,17 +181,27 @@ class AgentRuntime(ToolHost):
                 continuation_guard=continuation_guard, capability_names=capability_names, activity_observer=activity_observer,
                 commentary_observer=commentary_observer, continuation=continuation, context_observer=context_observer,
                 goal_request=goal_request, retain_settled_evidence=retain_settled_evidence)
-            result = store.finish(result)
+            try:
+                try:
+                    result = store.finish(result)
+                except UnresolvedToolWork as error:
+                    result = result.model_copy(update={"status": AgentRunStatus.INTERNAL_FAILURE,
+                        "assistant_text": None, "partial_text": result.assistant_text, "fulfillment": None,
+                        "message": str(error), "completion": result.completion.model_copy(
+                            update={"local_stop_reason": "internal_failure"})})
+                    result = store.finish(result)
+            except RunStateUnavailable:
+                # The conversation can still publish the accepted outcome. Keep
+                # the receipt failure distinct and never ask the model again.
+                self.last_host_failure = {"reason": "run_persistence"}
+                log.warning("The terminal run receipt could not be saved.")
+                result = result.model_copy(update={"run_receipt_unavailable": True})
             self._cached_results[identity] = result
             if len(self._cached_results)>32:
                 self._cached_results.pop(next(iter(self._cached_results)))
             return result
         except RunStateUnavailable as error:
             self.last_host_failure = {"reason": "run_persistence"}
-            if result is not None:
-                return result.model_copy(update={"status": AgentRunStatus.INTERNAL_FAILURE, "assistant_text": None,
-                    "fulfillment": None,
-                    "message": str(error), "completion": result.completion.model_copy(update={"finish_reason":"agent_task_unfinished", "interrupted":True, "local_stop_reason":"internal_failure"})})
             return self._unavailable(str(error))
         except Exception:
             self.last_host_failure = {"reason": "run_persistence"}
@@ -227,8 +240,6 @@ class AgentRuntime(ToolHost):
         bounded_level = 0
         settled, completions = [], []
         delivered_visuals, pending_visuals = [], []
-        inspection_repair_pending = inspection_followup_used = False
-        delivery_feedback_remaining = None
         completion = CompletionMetadata()
         definitions = tuple(d for d in self.registry.model_definitions()
                             if capability_names is None or d.name in capability_names)
@@ -320,8 +331,6 @@ class AgentRuntime(ToolHost):
             transport_retry_used = p.get("transport_retry_used", False)
             context_retry_used = p.get("context_retry_used", False)
             bounded_level = p["bounded_level"]
-            inspection_repair_pending, inspection_followup_used = p["inspection_repair_pending"], p["inspection_followup_used"]
-            delivery_feedback_remaining = p.get("delivery_feedback_remaining")
             delivered_visuals, pending_visuals = list(p["delivered_visuals"]), list(p["pending_visuals"])
             summary_requests, projections = p["summary_requests"], p["projections"]
             completion = CompletionMetadata.model_validate_json(json.dumps(p["completion"]))
@@ -379,8 +388,6 @@ class AgentRuntime(ToolHost):
                 transport_retry_used=transport_retry_used, context_retry_used=context_retry_used,
                 compaction_failures=compaction_failures,
                 bounded_level=bounded_level,
-                inspection_repair_pending=inspection_repair_pending, inspection_followup_used=inspection_followup_used,
-                delivery_feedback_remaining=delivery_feedback_remaining,
                 delivered_visuals=delivered_visuals, pending_visuals=pending_visuals,
                 summary_requests=summary_requests + (compactor.requests if compactor else 0), projections=projections,
                 completion=completion.model_dump(mode="json"), completions=[item.model_dump(mode="json") for item in completions],
@@ -400,10 +407,9 @@ class AgentRuntime(ToolHost):
 
         def result(status, message=None, text=None, *, unverified_claims=(), partial_text=None, fulfillment=None):
             from app.agent.contracts import CompactionReading
-            final = completion if status == AgentRunStatus.COMPLETED or fulfillment == "unfinished" else completion.model_copy(update={
-                "finish_reason": ("agent_recovery_stop" if status in RECOVERY_STOP_STATUSES
-                                  else "agent_task_unfinished"), "interrupted": True,
-                "local_stop_reason": None if completion.failure_reason else status.value})
+            final = completion
+            if status != AgentRunStatus.COMPLETED and fulfillment != "unfinished" and not completion.failure_reason:
+                final = completion.model_copy(update={"local_stop_reason": status.value})
             if unverified_claims:
                 final = final.model_copy(update={"unverified_claims": unverified_claims})
             outcome = AgentRunResult(status=status, fulfillment=fulfillment,
@@ -735,11 +741,12 @@ class AgentRuntime(ToolHost):
                     return result(AgentRunStatus.INCOMPLETE,
                         "The provider redelivered a tool-call identity. No repeated action was dispatched.")
                 if completion.incomplete:
+                    partial_text = response.partial_text or response.assistant_text
                     if completion.request_phase == "reply" and recover_provider_reply(completion.failure_reason):
                         continue
                     if completion.failure_reason in _REPLY_CONTEXT_REJECTIONS:
                         return result(AgentRunStatus.CONTEXT_LIMIT, completion.failure_message,
-                            partial_text=response.partial_text)
+                            partial_text=partial_text)
                     output_cutoff = completion.finish_reason == "length" and completion.failure_reason == "output_limit"
                     provider_interrupted = (completion.finish_reason == "error"
                                             and completion.failure_reason == "provider_unavailable")
@@ -767,7 +774,7 @@ class AgentRuntime(ToolHost):
                         set_generation_bounds(min(2, output_repairs))
                         report_activity(activity_observer, "Continuing with a smaller operation…")
                         continue
-                    if completion.failure_reason == "provider_unavailable" and settled and not response.partial_text:
+                    if completion.failure_reason == "provider_unavailable" and settled and not partial_text:
                         return result(AgentRunStatus.INCOMPLETE,
                             "The cloud provider could not finish the reply. Earlier tool results are shown below.",
                             partial_text=recorded_results_summary(settled))
@@ -776,7 +783,7 @@ class AgentRuntime(ToolHost):
                         message += " The incomplete tool generation was not executed."
                     return result(AgentRunStatus.INCOMPLETE,
                         message or "The model returned an incomplete response; no calls from that response were dispatched.",
-                        partial_text=response.partial_text)
+                        partial_text=partial_text)
                 failure = response.protocol_failure
                 rejected_reads = None
                 if response.rejected_calls:
@@ -830,11 +837,6 @@ class AgentRuntime(ToolHost):
                     consecutive_format_failures = 0
                     if bounded_level:
                         set_generation_bounds(0)
-                    if inspection_repair_pending and not inspection_followup_used:
-                        inspection_followup_used = True
-                        transcript.append({"role": "system", "content": INSPECTION_REPAIR_GUIDANCE})
-                        report_activity(activity_observer, "Correcting the browser-check request…")
-                        continue
                     evidence = tuple(item.model_copy(update={"call": execution_call(item.call)}) for item in settled)
                     missing_outputs = unfulfilled_deliverables(delivery_requirements, evidence)
                     if missing_outputs:
@@ -842,28 +844,12 @@ class AgentRuntime(ToolHost):
                         names = ", ".join(path[:180] for path in missing_outputs[:6])
                         if remaining > 6:
                             names += f" and {remaining - 6} more"
-                        if delivery_feedback_remaining is not None and remaining >= delivery_feedback_remaining:
-                            return result(AgentRunStatus.INCOMPLETE, "Required output files still need verification.",
-                                partial_text=completion_handover(("required output files",), evidence, delivery_requirements)
-                                + "\n\nUnverified output files include " + names + ".",
-                                unverified_claims=("required_output_files",), fulfillment="unfinished")
-                        delivery_feedback_remaining = remaining
-                        proposal = {"role": "assistant", "content": response.assistant_text}
-                        if response.openai_response is not None:
-                            proposal[REPLAY_KEY] = response.openai_response.model_dump(mode="json")
-                        transcript.extend((proposal, {"role": "system", "content":
-                            f"The recorded tools still need to verify {remaining} requested output file(s). "
-                            f"Missing evidence covers {names}. Continue authorized work and use current file "
-                            "receipts to verify the requested outputs, or report any concrete blocker."}))
-                        report_activity(activity_observer, "Checking the requested output files…")
-                        continue
+                        return result(AgentRunStatus.INCOMPLETE, "Required output files still need verification.",
+                            partial_text=completion_handover(("required output files",), evidence, delivery_requirements)
+                            + "\n\nUnverified output files include " + names + ".",
+                            unverified_claims=("required_output_files",), fulfillment="unfinished")
                     answer = response.assistant_text
                     missing = unsupported_claims(answer, evidence, request_text=current_request)
-                    if missing:
-                        return result(AgentRunStatus.INCOMPLETE,
-                            "The recorded tool results could not verify " + " and ".join(missing) + ".",
-                            partial_text=completion_handover(missing, evidence, delivery_requirements),
-                            unverified_claims=tuple(label.replace(" ", "_") for label in missing))
                     if unresolved_denied_reversal(evidence):
                         return result(AgentRunStatus.INCOMPLETE, "Approval to restore the prior file revision was denied.",
                             partial_text=answer, fulfillment="unfinished")
@@ -874,9 +860,14 @@ class AgentRuntime(ToolHost):
                     stopped = check()
                     if stopped is not None:
                         return stopped
-                    if response_observer is not None and response.openai_response is not None:
+                    if missing:
+                        # Unsupported wording affects presentation only. The
+                        # operation receipts and terminal response stay settled.
+                        answer = completion_handover(missing, evidence, delivery_requirements)
+                    elif response_observer is not None and response.openai_response is not None:
                         response_observer(message_id, response.openai_response)
-                    return result(AgentRunStatus.COMPLETED, text=answer, fulfillment=fulfillment)
+                    return result(AgentRunStatus.COMPLETED, text=answer, fulfillment=fulfillment,
+                        unverified_claims=tuple(label.replace(" ", "_") for label in missing))
                 accepted_bounded_generation = bounded_level > 0
                 call_ids=[c.provider_call_id for c in response.capability_calls]
                 if len(set(call_ids))!=len(call_ids):
@@ -936,26 +927,17 @@ class AgentRuntime(ToolHost):
                         message_id, response.assistant_text, live_text=response.live_commentary))
                 supplements = [rejected_reads] if rejected_reads is not None else []
                 parallel_reads = self._can_parallelize_reads(operations, advertised, continuation_guard)
+                serial_batch = not parallel_reads and len(operations) > 1
+                stopped = check()
+                if stopped is not None:
+                    return stopped
+                node_ids = store.start_tools(tuple(tool_identity(call, call_fingerprint(operation))
+                    for call, operation in zip(response.capability_calls, operations, strict=True)),
+                    message_id=message_id, call_ids=call_ids, pending=serial_batch)
+                calls_count += len(node_ids)
                 if parallel_reads:
-                    prepared_calls = []
-                    planned_calls = []
+                    prepared_calls = tuple(zip(response.capability_calls, node_ids, strict=True))
                     batch_persistence = settled_batch_observer is not None
-                    for call in response.capability_calls:
-                        stopped = check()
-                        if stopped is not None:
-                            return stopped
-                        digest = call_fingerprint(execution_call(call))
-                        if batch_persistence:
-                            planned_calls.append((call, digest))
-                        else:
-                            node_id = store.start_tool(*tool_identity(call, digest))
-                            calls_count += 1
-                            prepared_calls.append((call, digest, node_id))
-                    if batch_persistence:
-                        node_ids = store.start_tools(tuple(tool_identity(call, digest) for call, digest in planned_calls))
-                        prepared_calls = [(call, digest, node_id)
-                                          for (call, digest), node_id in zip(planned_calls, node_ids)]
-                        calls_count += len(prepared_calls)
                     batch_started = perf_counter()
                     report_activity(activity_observer, "Reading requested files…")
                     with ThreadPoolExecutor(
@@ -979,7 +961,7 @@ class AgentRuntime(ToolHost):
                             deadline_cancellation=deadline,
                             activity_observer=None,
                             tool_paths=tool_paths,
-                        ) for call, _, node_id in prepared_calls]
+                        ) for call, node_id in prepared_calls]
                         outcomes = []
                         for future in futures:
                             try:
@@ -998,14 +980,14 @@ class AgentRuntime(ToolHost):
                         items = tuple(SettledCall(provider_message_id=message_id, call=call,
                             result=outcome.result,
                             assistant_text=response.assistant_text if outcome.result is first_result else None)
-                            for (call, _, _), outcome in zip(prepared_calls, outcomes) if outcome.result is not None)
+                            for (call, _), outcome in zip(prepared_calls, outcomes) if outcome.result is not None)
                         settled.extend(items)
                         if items:
                             settled_batch_observer(items)
                         store.settle_tools(tuple((node_id, outcome.result)
-                            for (_, _, node_id), outcome in zip(prepared_calls, outcomes)),
+                            for (_, node_id), outcome in zip(prepared_calls, outcomes)),
                             evidence=items if keep_settlements else ())
-                    for (call, digest, node_id), outcome in zip(prepared_calls, outcomes):
+                    for (call, node_id), outcome in zip(prepared_calls, outcomes):
                         if outcome.result is not None:
                             item = SettledCall(provider_message_id=message_id, call=call,
                                 result=outcome.result,
@@ -1046,16 +1028,14 @@ class AgentRuntime(ToolHost):
                     if read_stop is not None:
                         return result(*read_stop)
                     transcript.extend(supplements)
-                    if inspection_repair_pending:
-                        transcript.append({"role": "system", "content": INSPECTION_REPAIR_GUIDANCE})
                     continue
-                for index, (call, operation) in enumerate(zip(response.capability_calls, operations, strict=True)):
-                    stopped=check()
-                    if stopped is not None:
-                        return stopped
-                    digest = call_fingerprint(operation)
-                    node_id = store.start_tool(*tool_identity(call, digest))
-                    calls_count += 1
+                for index, (call, operation, node_id) in enumerate(
+                        zip(response.capability_calls, operations, node_ids, strict=True)):
+                    if serial_batch:
+                        stopped = check()
+                        if stopped is not None:
+                            return stopped
+                        store.dispatch_tool(node_id)
                     edit_rejection = (edit_progress.before(operation, step=requests)
                         if operation.capability == "filesystem.edit_text" else None)
                     if edit_rejection is not None:
@@ -1083,7 +1063,8 @@ class AgentRuntime(ToolHost):
                         transcript.append(model_capability_result_message(call,outcome.result.model_dump(mode="json"),
                             provider_message_id=message_id))
                         if call.capability == "project.inspect":
-                            inspection_repair_pending = needs_inspection_repair(call, outcome.result)
+                            if needs_inspection_repair(call, outcome.result):
+                                supplements.append({"role": "system", "content": INSPECTION_REPAIR_GUIDANCE})
                             if outcome.result.success and not token.is_cancelled:
                                 tool = self.registry.resolve(call.capability)
                                 supplement = inspection_image_message(tool, outcome.result, self.model)
@@ -1093,23 +1074,31 @@ class AgentRuntime(ToolHost):
                                         output = outcome.result.output
                                         pending_visuals.extend(observation["screenshot_sha256"] for observation in
                                             [*output.get("checkpoints", []), output])
-                        elif outcome.result.error is not None and outcome.result.error.code in {
-                                CapabilityErrorCode.PERMISSION_DENIED, CapabilityErrorCode.CANCELLED,
-                                CapabilityErrorCode.OUTCOME_UNKNOWN}:
-                            inspection_repair_pending = False
                     if outcome.stop_status is not None:
                         if outcome.result is None:
                             store.stop_tool(node_id)
-                        return result(outcome.stop_status,outcome.stop_message)
+                        partial = (recorded_results_summary(settled)
+                                   if outcome.stop_status == AgentRunStatus.ACTION_OUTCOME_UNKNOWN else None)
+                        return result(outcome.stop_status, outcome.stop_message, partial_text=partial)
                     if edit_batch and outcome.result is not None and not outcome.result.success:
                         # A sibling may depend on the failed edit. Ask for a new proposal
                         # and provide a result for every call without claiming execution.
-                        for skipped_call in response.capability_calls[index + 1:]:
-                            skipped = failure_result(uuid4().hex, skipped_call.capability, CapabilityFailure(
+                        skipped_items = []
+                        for skipped_call, skipped_id in zip(response.capability_calls[index + 1:], node_ids[index + 1:], strict=True):
+                            skipped = failure_result(skipped_id, skipped_call.capability, CapabilityFailure(
                                 code=CapabilityErrorCode.NOT_DISPATCHED,
-                                message="This edit was not dispatched because an earlier edit was rejected."))
+                                message="This edit was not dispatched because an earlier edit was rejected."),
+                                undispatched=True)
+                            skipped_items.append(SettledCall(provider_message_id=message_id, call=skipped_call,
+                                                             result=skipped))
                             transcript.append(model_capability_result_message(skipped_call,
                                 skipped.model_dump(mode="json"), provider_message_id=message_id))
+                        settled.extend(skipped_items)
+                        store.settle_tools(tuple((item.result.call_id, item.result) for item in skipped_items),
+                            evidence=skipped_items if keep_settlements else (), undispatched=True)
+                        if settled_observer is not None:
+                            for item in skipped_items:
+                                settled_observer(item)
                         if outcome.edit_source_mismatch:
                             transcript.append({"role": "system", "content":
                                 "Read the current source of the rejected edit and rebuild its exact excerpt from that read. "
@@ -1121,8 +1110,6 @@ class AgentRuntime(ToolHost):
                 transcript.extend(supplements)
                 if accepted_bounded_generation:
                     set_generation_bounds(0)
-                if inspection_repair_pending:
-                    transcript.append({"role": "system", "content": INSPECTION_REPAIR_GUIDANCE})
         except RunStateUnavailable as error:
             self.last_host_failure = {"reason": "run_persistence"}
             return result(AgentRunStatus.INTERNAL_FAILURE, str(error))

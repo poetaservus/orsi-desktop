@@ -16,6 +16,7 @@ from app.capabilities.contracts import (CapabilityArgumentError, CapabilityConte
 from app.capabilities.filesystem_edit_text import EditSourceMismatch
 from app.capabilities.registry import CapabilityLookupError, CapabilityRegistry
 from app.execution.audit import JournaledCapabilityExecutor
+from app.execution.executor import has_external_side_effect
 from app.security.host_access import HostAccessPolicy
 from app.security.permissions import (DEFAULT_APPROVAL_TTL_SECONDS, ApprovalManager, ApprovalRecord, ApprovalStatus, AuthorizationCode,
     PermissionAuthorization, PermissionDecision, PermissionEvaluation, PermissionGate, PreparedCapabilityCall,
@@ -378,12 +379,13 @@ class ToolHost:
             phase_timings[phase] = round((perf_counter() - execution_started) * 1000)
         except Exception:
             log.exception("Capability result persistence failed unexpectedly.")
-            return _CallOutcome(
-                stop_status=AgentRunStatus.INTERNAL_FAILURE,
-                stop_message="The capability result could not be persisted safely. Review its outcome before retrying.",
-            )
+            message = "The capability result could not be persisted safely. Review its outcome before retrying."
+            if not (has_external_side_effect(capability.permission) and self.executor.restart_required):
+                return _CallOutcome(stop_status=AgentRunStatus.INTERNAL_FAILURE, stop_message=message)
+            result = failure_result(internal_call_id, call.capability, CapabilityFailure(
+                code=CapabilityErrorCode.OUTCOME_UNKNOWN, message=message))
         if result.error is not None and result.error.code == CapabilityErrorCode.OUTCOME_UNKNOWN:
-            return _CallOutcome(result=result, stop_status=AgentRunStatus.INTERNAL_FAILURE,
+            return _CallOutcome(result=result, stop_status=AgentRunStatus.ACTION_OUTCOME_UNKNOWN,
                                 stop_message=result.error.message)
         if (
             result.error is not None

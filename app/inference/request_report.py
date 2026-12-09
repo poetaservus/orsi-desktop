@@ -10,7 +10,8 @@ _FINISHES = {"stop", "tool_calls", "length", "content_filter", "cancelled", "err
 _FAILURES = set(get_args(ResponseFailureReason))
 _STOPS = {"repeated_call", "semantic_correction_limit", "incomplete", "cancelled", "timed_out",
           "step_limit", "capability_call_limit", "protocol_failure_limit", "model_request_limit",
-          "approval_required", "transcript_limit", "context_limit", "model_unavailable", "internal_failure"}
+          "approval_required", "transcript_limit", "context_limit", "model_unavailable", "internal_failure",
+          "action_outcome_unknown"}
 _CLAIMS = set(get_args(UnverifiedClaim))
 
 
@@ -44,7 +45,15 @@ def request_report(completion: CompletionMetadata, history=()):
     records = [request_evidence(item) for item in history]
     totals = {field: sum(r[field] for r in records) if records and all(r[field] is not None for r in records) else None
               for field in ("input_tokens", "output_tokens", "total_tokens")}
-    return json.dumps({"schema": "orsi.request-report.v1", "history_available": bool(records),
+    summary = request_evidence(completion)
+    final = next((record for record in reversed(records)
+                  if summary["request_id"] is not None and record["request_id"] == summary["request_id"]), None)
+    if final is None:
+        final = dict(summary, local_stop_reason=None, unverified_claims=[])
+        if final["finish_reason"] in {"agent_task_unfinished", "agent_recovery_stop", "agent_budget_limit"}:
+            final["finish_reason"] = None  # The original provider finish may be absent from older records.
+    return json.dumps({"schema": "orsi.request-report.v2", "history_available": bool(records),
                        "recorded_requests": len(records) if records else None,
-                       "reported_usage_sum": totals, "final": request_evidence(completion),
+                       "reported_usage_sum": totals, "final": final,
+                       "turn": {key: summary[key] for key in ("local_stop_reason", "unverified_claims")},
                        "requests": records}, indent=2, allow_nan=False)

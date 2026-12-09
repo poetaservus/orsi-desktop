@@ -232,7 +232,7 @@ class CapabilityExecutor:
                 worker.join(self._limits.cancellation_grace_seconds)
                 if worker.is_alive():
                     poisoned = True
-                if _has_external_side_effect(prepared.request.permission):
+                if has_external_side_effect(prepared.request.permission):
                     stop_code = CapabilityErrorCode.OUTCOME_UNKNOWN
                     stop_message = "The action was interrupted; its outcome needs review before any retry."
                 return self._failure(
@@ -357,7 +357,7 @@ class CapabilityExecutor:
         if prepared.capability.requires_exact_approval and authorization.decision != PermissionDecision.ASK:
             return "This capability requires explicit approval for each exact call."
         if (
-            _has_external_side_effect(prepared.request.permission)
+            has_external_side_effect(prepared.request.permission)
             and authorization.decision != PermissionDecision.ASK
         ):
             return "State-changing and execution capabilities require explicit approval for each exact call."
@@ -417,7 +417,7 @@ class CapabilityExecutor:
         error: BaseException,
     ) -> CapabilityResult:
         if isinstance(error, TaskCancelled):
-            if _has_external_side_effect(prepared.request.permission):
+            if has_external_side_effect(prepared.request.permission):
                 return self._failure(prepared, started, CapabilityErrorCode.OUTCOME_UNKNOWN,
                     "The action was interrupted; its outcome needs review before any retry.")
             return self._failure(
@@ -429,7 +429,7 @@ class CapabilityExecutor:
         if isinstance(error, CapabilityExecutionError):
             return self._failure(prepared, started, error.code, str(error))
         if isinstance(error, _InvalidCapabilityOutput):
-            if _has_external_side_effect(prepared.request.permission):
+            if has_external_side_effect(prepared.request.permission):
                 return self._failure(prepared, started, CapabilityErrorCode.OUTCOME_UNKNOWN,
                     "The action result could not be verified. Review the target before any retry.")
             return self._failure(
@@ -446,10 +446,10 @@ class CapabilityExecutor:
         return self._failure(
             prepared,
             started,
-            (CapabilityErrorCode.OUTCOME_UNKNOWN if _has_external_side_effect(prepared.request.permission)
+            (CapabilityErrorCode.OUTCOME_UNKNOWN if has_external_side_effect(prepared.request.permission)
              else CapabilityErrorCode.INTERNAL_ERROR),
             ("The action result could not be verified. Review the target before any retry."
-             if _has_external_side_effect(prepared.request.permission)
+             if has_external_side_effect(prepared.request.permission)
              else "The capability failed unexpectedly."),
         )
 
@@ -577,7 +577,7 @@ class CapabilityExecutor:
         return max(0, int((perf_counter() - started) * 1000))
 
 
-def _has_external_side_effect(permission: PermissionClass) -> bool:
+def has_external_side_effect(permission: PermissionClass) -> bool:
     return permission in {
         PermissionClass.WRITE,
         PermissionClass.EXECUTE,
