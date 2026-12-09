@@ -186,9 +186,11 @@ def test_wire_decodes_native_live_audio_and_never_forwards_raw_errors(qt):
     assert not wire.ready and not wire.timer.isActive()
 
 
-@pytest.mark.parametrize("model,personality_id,language_code,language_instruction", [
-    (DEFAULT_LIVE_MODEL, "choom", "hu", "Preferred reply language: Hungarian (hu)."),
-    (LIVE_MODELS[1], "original", "auto", "Auto: use the language of the latest user's own request."),
+@pytest.mark.parametrize("model", LIVE_MODELS)
+@pytest.mark.parametrize("personality_id,language_code,language_instruction", [
+    ("choom", "hu", "Preferred reply language: Hungarian (hu)."),
+    ("original", "en", "Preferred reply language: English (en)."),
+    ("choom", "auto", "Auto: use the language of the latest user's own request."),
 ])
 def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, personality_id,
                                                       language_code, language_instruction):
@@ -208,8 +210,10 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
         assert instructions.startswith(CORE_BEHAVIOR + "\n\n")
         assert instructions.count(personality.guidance) == 1
         assert language_instruction in instructions
-        assert "Apply these instructions only when the reply language is Hungarian." in instructions
-        assert "Use standard Budapest Hungarian pronunciation," in instructions
+        assert ("Use standard Budapest Hungarian pronunciation," in instructions) == (language_code == "hu")
+        assert ("follow the language of the user's latest clear speech" in instructions) == (language_code == "auto")
+        assert ("Switch promptly when the user speaks a different language" in instructions) == (language_code == "auto")
+        assert "progress, and task status regardless of the language in application or worker updates" in instructions
         assert ("<|SpawnThinking|>" in instructions) == (model == LIVE_MODELS[1])
         assert "Always delegate explicit requests to use a named O.R.S.I. skill." in sent[0]["session"]["instructions"]
         assert "Always delegate explicit requests to create or edit an image." in sent[0]["session"]["instructions"]
@@ -467,7 +471,10 @@ def test_live_reopens_with_profile_personality_and_reply_language(live_window, m
     live = window._live_voice
     first_wire = live.transport
     default = get_personality("orsi-default")
-    assert default.guidance in first_wire.start_request["session"]["instructions"]
+    auto_instructions = first_wire.start_request["session"]["instructions"]
+    assert default.guidance in auto_instructions
+    assert "follow the language of the user's latest clear speech" in auto_instructions
+    assert "Use standard Budapest Hungarian pronunciation," not in auto_instructions
 
     window._toggle_settings()
     assert not live.connected and not live.microphone.active
