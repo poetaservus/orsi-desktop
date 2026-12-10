@@ -8,12 +8,13 @@ from PySide6.QtCore import QThread, QUrl, Qt, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QProgressBar, QVBoxLayout)
 
-from app.portable.deployment import DeploymentError, deploy_node, installed_local_models
+from app.portable.deployment import DeploymentError, deploy_node, installed_local_models, suggest_node_destination
 from app.portable.identity import DEPLOYMENT_DISABLED, is_deployed_node, node_name
 from app.runtime.cancellation import CancellationSource, TaskCancelled
 from app.ui.personal_profile import _PANEL_STYLE, label
 from app.ui.settings_style import DEPLOYMENT_DIALOG_GRADIENT
 from app.vault.profiles import public_error
+from app.vault.types import VaultError
 
 
 class DeploymentWorker(QThread):
@@ -146,8 +147,16 @@ class PortableDeploymentDialog(QDialog):
 
     def _choose(self):
         parent = QFileDialog.getExistingDirectory(self, ui_text('Choose a drive or parent folder for the new node'))
-        if parent:
-            self.location.setText(str(Path(parent) / "ORSI-node"))
+        if not parent:
+            return
+        try:
+            destination = suggest_node_destination(self.manager, parent)
+        except (OSError, VaultError) as error:
+            self.location.clear()
+            self.status.setText(str(error) if isinstance(error, DeploymentError) else public_error(error))
+            return
+        self.location.setText(str(destination))
+        self.status.clear()
 
     def _busy(self):
         return self.worker is not None and self.worker.isRunning()

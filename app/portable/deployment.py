@@ -253,18 +253,45 @@ def _workspace_payload(root, include_profile):
             for path, size in _tree(workspace)] if include_profile and workspace.is_dir() else []
 
 
+def _protected_destination_roots(manager):
+    return tuple(Path(os.path.abspath(path)) for path in (manager.application_root, *manager.known_roots))
+
+
+def _overlaps_protected_root(destination, roots):
+    return any(destination.is_relative_to(root) or root.is_relative_to(destination) for root in roots)
+
+
+def suggest_node_destination(manager, parent):
+    """Suggest a new child folder without creating it or changing copy tracking."""
+    parent = Path(parent).absolute()
+    files.ordinary(parent)
+    parent = Path(os.path.abspath(parent))
+    if not parent.is_dir():
+        raise DeploymentError("Choose an existing destination folder or reconnect its drive.")
+    protected = _protected_destination_roots(manager)
+    if any(parent.is_relative_to(root) for root in protected):
+        raise DeploymentError("Choose a drive or parent folder outside this installation and its profiles.")
+    for number in range(1, 1000):
+        name = "ORSI-node" if number == 1 else f"ORSI-node-{number:03d}"
+        candidate = parent / name
+        if _overlaps_protected_root(candidate, protected):
+            continue
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            return candidate
+    raise DeploymentError("Enter a new node folder name or choose another parent folder.")
+
+
 def _destination(manager, destination):
     destination = Path(destination).absolute()
     files.ordinary(destination)
     destination = Path(os.path.abspath(destination))
     if destination.exists():
         raise DeploymentError("This destination already exists. Choose a new node folder; existing files were preserved.")
-    protected = {manager.application_root / name for name in ("app", "config", "runtime", "models", "tools", "state", "profiles")}
-    protected.update(manager.known_roots)
-    protected.add(manager.application_root)
-    if any(destination.is_relative_to(root) or root.is_relative_to(destination)
-           for root in (Path(os.path.abspath(path)) for path in protected)):
-        raise DeploymentError("Choose a new folder outside this installation and its profiles.")
+    if _overlaps_protected_root(destination, _protected_destination_roots(manager)):
+        raise DeploymentError("Choose a new folder outside this installation and its registered profile locations. "
+                              "Use Choose folder… to suggest an available name.")
     if not destination.parent.is_dir():
         raise DeploymentError("Choose an existing destination folder or reconnect its drive.")
     return destination

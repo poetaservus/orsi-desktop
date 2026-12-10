@@ -438,7 +438,7 @@ def test_installed_local_capabilities_are_included_by_default(manager):
     assert (result.destination / "runtime/python/Lib/site-packages/nvidia/lib.dll").is_file()
 
 
-@pytest.mark.parametrize("problem", ["existing", "inside_profile", "aliased_profile", "inside_install", "missing_parent", "invalid_runtime", "missing_application", "missing_models", "full_drive"])
+@pytest.mark.parametrize("problem", ["existing", "inside_profile", "aliased_profile", "inside_install", "registered_copy", "missing_parent", "invalid_runtime", "missing_application", "missing_models", "full_drive"])
 def test_invalid_destination_or_inputs_preserve_source(manager, monkeypatch, problem):
     target = destination(manager)
     options = {}
@@ -453,6 +453,8 @@ def test_invalid_destination_or_inputs_preserve_source(manager, monkeypatch, pro
         target = outside / ".." / manager.application_root.name / "profiles/original/node"
     elif problem == "inside_install":
         target = manager.application_root / "new-node"
+    elif problem == "registered_copy":
+        manager.known_roots.add(target / PROFILE_FOLDER)
     elif problem == "missing_parent":
         target = target / "missing-parent/node"
     elif problem == "invalid_runtime":

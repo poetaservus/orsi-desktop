@@ -77,6 +77,34 @@ def test_open_dialog_and_deploy_current_profile_flushes_pending_preferences(qt, 
         copied.lock()
 
 
+def test_picker_skips_registered_and_existing_node_folders(qt, controller, monkeypatch):
+    manager = controller.manager
+    parent = manager.application_root.parent
+    previous_node = parent / "ORSI-node"
+    previous_copy = previous_node / PROFILE_FOLDER
+    manager.copies.remember(previous_copy, manager.locator.profile_id, encrypted=True)
+    manager.known_roots.add(previous_copy)
+    occupied = parent / "ORSI-node-002"
+    occupied.mkdir()
+    original = occupied / "keep.txt"
+    original.write_text("existing files")
+    monkeypatch.setattr(ui.QFileDialog, "getExistingDirectory", lambda *args: str(parent))
+
+    dialog = ui.PortableDeploymentDialog(manager, controller.window)
+    target = parent / "ORSI-node-003"
+    try:
+        dialog.choose.click()
+        assert dialog.location.text() == str(target)
+        assert not target.exists()
+        dialog.start_button.click()
+        wait_until(qt, lambda: dialog.worker is None)
+        assert dialog.result is not None and dialog.result.destination == target
+        assert original.read_text() == "existing files" and not previous_node.exists()
+        assert previous_copy in {manager.copies.path(entry) for entry in manager.copies.entries()}
+    finally:
+        dialog.reject()
+
+
 def test_fresh_choice_does_not_export_profile(qt, controller, monkeypatch):
     import app.portable.deployment as deployment
     from app.portable.volumes import DriveLabelResult
