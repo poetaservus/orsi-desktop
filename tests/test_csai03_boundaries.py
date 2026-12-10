@@ -112,6 +112,8 @@ def test_scoped_context_pressure_does_not_fall_back_to_history(tmp_path, native_
     "Use only the new customer file.",
     "Ignore the previous customer's context.",
     "Switch to customer B.",
+    "Build the fixture without changing any existing files or reading any prior documents.",
+    "Build the fixture without changing any existing files. Ignore the previous conversation.",
 ])
 def test_ambiguous_source_selection_makes_no_requests(tmp_path, native_sdk, instruction):
     engine, counts, requests, _ = native_sdk()

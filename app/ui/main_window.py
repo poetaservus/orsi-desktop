@@ -786,6 +786,7 @@ class MainWindow(QMainWindow):
             conversation_id=self._attachment_conversation_id)
         message_layout.addWidget(self.attachment_tray)
         self.attachment_hint = QLabel(self._message_composer)
+        self._source_selection_notice = False
         self.attachment_hint.setObjectName("attachmentHint")
         self.attachment_hint.setTextFormat(Qt.TextFormat.PlainText)
         self.attachment_hint.setFixedHeight(26)
@@ -942,6 +943,7 @@ class MainWindow(QMainWindow):
         self._context_draft_timer.setInterval(150)
         self._context_draft_timer.timeout.connect(self._refresh_context_draft)
         self.input.textChanged.connect(self._schedule_context_draft)
+        self.input.textChanged.connect(self._clear_source_selection_notice)
         self.attachment_tray.changed.connect(self._schedule_context_draft)
         self.add_placeholder.clicked.connect(self._pick_attachments)
         self.folder_placeholder.setToolTip(ui_text('Choose working folder'))
@@ -2272,13 +2274,20 @@ class MainWindow(QMainWindow):
         if self._approval_panel is None and not self._questions_visible() and self.composer.height() != height:
             self._animate_composer_height(height, animated=False)
 
-    def _attachment_notice(self, text):
+    def _attachment_notice(self, text, *, source_selection=False):
+        self._source_selection_notice = source_selection
         self.attachment_hint.setToolTip(text)
         self.attachment_hint.setText(self.attachment_hint.fontMetrics().elidedText(
             text, Qt.TextElideMode.ElideRight, max(150, self.composer.width() - 44)))
         self.attachment_hint.show()
         if self._approval_panel is None and not self._questions_visible():
             self._animate_composer_height(self._message_composer_height(), animated=False)
+
+    def _clear_source_selection_notice(self):
+        if self._source_selection_notice:
+            self._source_selection_notice = False
+            self.attachment_hint.hide()
+            self._refresh_attachment_composer()
 
     def _attachment_idle(self):
         if getattr(self, "_closing", False):
@@ -2344,8 +2353,9 @@ class MainWindow(QMainWindow):
         try:
             _, submitted_only = source_selection(message, attachments)
         except ValueError as exc:
-            self._attachment_notice(str(exc))
+            self._attachment_notice(str(exc), source_selection=True)
             return
+        self._clear_source_selection_notice()
         spoken_skill = None
         if voice_submission:
             try:

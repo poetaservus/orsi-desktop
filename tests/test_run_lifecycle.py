@@ -371,8 +371,12 @@ def test_post_commit_diagnostic_failure_cannot_change_delivery(make_engine, tmp_
         service.shutdown()
 
 
-@pytest.mark.parametrize("iteration", range(3))
-def test_desktop_multi_tool_completion_and_reopened_history(tmp_path, iteration):
+@pytest.mark.parametrize(("iteration", "request_text"), [
+    (0, "Build TaskWheel."),
+    (1, "Build the fixture without changing any existing files."),
+    (2, "Create the fixture without touching unrelated files."),
+])
+def test_desktop_multi_tool_completion_and_reopened_history(tmp_path, iteration, request_text):
     """Drive the real desktop, approvals, files and Windows process with a scripted provider."""
     import os
     from PySide6.QtTest import QTest
@@ -408,8 +412,15 @@ def test_desktop_multi_tool_completion_and_reopened_history(tmp_path, iteration)
     window.show()
     app.processEvents()
     try:
-        QTest.keyClicks(window.input, "Create and edit the fixture, run its command, and verify the output.")
-        assert window.submit()
+        window.input.setPlainText("Ignore the previous conversation.")
+        window.send.click()
+        assert window.thread is None and not model.requests
+        assert "/sources" in window.attachment_hint.toolTip() and not window.attachment_hint.isHidden()
+
+        window.input.setPlainText(request_text)
+        assert window.attachment_hint.isHidden()
+        window.send.click()
+        assert window.worker is not None
         previews, delivered = [], []
         window.worker.text_updated.connect(previews.append)
         window.worker.finished.connect(delivered.append)
