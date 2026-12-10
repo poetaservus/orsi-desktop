@@ -85,7 +85,7 @@ def test_denied_restoration_uses_revision_evidence(tmp_path, make_service, kind,
     assert reopened.messages()[-1]["content"] == answer
     status = reopened.status_snapshot()
     assert (status["completed"], status["failed"], status["unfinished"]) == (1, 0, int(unfinished))
-    assert status["successful"] == 0 and status["fulfillment_rate"] == (0 if unfinished else None)
+    assert status["success_rate"] == 100
 
 
 @requires_windows
@@ -119,7 +119,7 @@ def test_reply_and_delivery_receipt_survive_unrelated_failures(tmp_path, make_se
     assert [item.result.error.code.value for item in outcome.settled_calls if not item.result.success] == errors
     assert target.read_bytes() == b"output" and not optional.exists()
     stats = service.store.status_snapshot()
-    assert stats["completed"] == stats["fulfillment_unknown"] == 1 and stats["successful"] == 0
+    assert stats["completed"] == 1 and stats["success_rate"] == 100
     if recovery in {"correction", "independent", "alternative"}:
         assert stats["recovered"] == 1
 
@@ -144,11 +144,11 @@ def test_consecutive_replies_preserve_partial_and_finished_reports(tmp_path, mak
     store = ConversationStore(service.store.path)
     assert [turn.outcome.fulfillment for turn in store.turns()] == ["unknown"] * 3
     stats = store.status_snapshot()
-    assert (stats["completed"], stats["successful"], stats["unfinished"], stats["fulfillment_unknown"]) == (3, 0, 0, 3)
-    assert stats["success_rate"] == 100 and stats["fulfillment_rate"] is None
+    assert (stats["completed"], stats["failed"], stats["unfinished"]) == (3, 0, 0)
+    assert stats["success_rate"] == 100
 
 
-def test_informational_chat_and_legacy_completion_remain_unverified(tmp_path):
+def test_informational_chat_and_legacy_completion_count_as_completed_runs(tmp_path):
     class Chat(InferenceEngine):
         requests = 0
 
@@ -173,8 +173,8 @@ def test_informational_chat_and_legacy_completion_remain_unverified(tmp_path):
     store = ConversationStore(path)
     assert store.turns()[0].outcome.fulfillment is None and store.turns()[0].outcome.execution_completed
     stats = store.status_snapshot()
-    assert (stats["completed"], stats["successful"], stats["fulfillment_unknown"]) == (1, 0, 1)
-    assert stats["success_rate"] == 100 and stats["fulfillment_rate"] is None
+    assert (stats["completed"], stats["failed"], stats["unfinished"]) == (1, 0, 0)
+    assert stats["success_rate"] == 100
     assert model.requests == 1
 
 

@@ -48,7 +48,6 @@ def aggregate_conversation(conversation, *, pricing=None):
     messages, turns = items(get(conversation, "messages")), items(get(conversation, "turns"))
     result = {"user_requests": sum(get(m, "role") == "user" for m in messages),
               "completed": 0, "failed": 0, "interrupted": 0, "unfinished": 0,
-              "successful": 0, "fulfillment_unfinished": 0, "fulfillment_unknown": 0,
               "recovered": 0, "compactions": 0, "repetition_loops": 0, "task_timeouts": 0, "tool_executions": 0}
     records, covered_messages, seen_requests = [], set(), set()
     model_requests, unknown_requests, task_ms, tool_ms = 0, 0, [], []
@@ -99,9 +98,6 @@ def aggregate_conversation(conversation, *, pricing=None):
         result[bucket] += 1
         if naturally_unfinished:
             result["completed"] += 1
-            result["fulfillment_unfinished"] += 1
-        elif status == "completed":
-            result["successful" if fulfillment == "verified_delivery" else "fulfillment_unknown"] += 1
         result["task_timeouts"] += status == "timed_out"
         result["repetition_loops"] += status == "repeated_call"
         # Fallback only when the outcome has no request history (older records).
@@ -166,7 +162,6 @@ def aggregate_conversation(conversation, *, pricing=None):
                 and r["cached_input_tokens"] <= r["input_tokens"]]
     eligible_input = sum(r["input_tokens"] for r in eligible)
     eligible_cached = sum(r["cached_input_tokens"] for r in eligible)
-    assessed = result["successful"] + result["fulfillment_unfinished"]
     result.update(model_requests=model_requests, unknown_requests=unknown_requests,
         usage_requests=len(totals), cache_requests=len(eligible), request_records=len(records),
         cache_input_tokens=eligible_input, cache_cached_tokens=eligible_cached,
@@ -181,7 +176,6 @@ def aggregate_conversation(conversation, *, pricing=None):
         retries=sum(max(0, r["attempts"] - 1) for r in records if r["attempts"] is not None)
             if any(r["attempts"] is not None for r in records) else None,
         provider_attempts=total("attempts"),
-        fulfillment_rate=result["successful"] / assessed * 100 if assessed else None,
         success_rate=result["completed"] / (result["completed"] + result["failed"]) * 100
             if result["completed"] + result["failed"] else None)
     for key, field in (("duration", "duration_ms"), ("first_event", "first_event_ms"), ("first_text", "first_text_ms")):
@@ -312,24 +306,22 @@ def status_document(stats, *, model=None, provider=None, effort=None, activity="
     for label, key in (("Retries (reported transport attempts)", "retries"), ("Provider timeouts", "provider_timeouts"),
                        ("Timed-out tasks", "task_timeouts")):
         metric("Performance", label, key)
-    metric("Reliability", "Successful tasks", "successful", "All tracked output files have publication receipts.")
-    metric("Reliability", "Fulfillment unknown", "fulfillment_unknown", "Settled runs without sufficient fulfillment evidence, including older completions.")
     metric("Reliability", "Unfinished / paused tasks", "unfinished", "Known unfinished assignments and paused runs.")
     metric("Reliability", "Interrupted tasks", "interrupted", "Runs cancelled by the user or runtime.")
     for label, key in (("Retries", "retries"), ("Provider context-overflow events", "context_overflows"),
                        ("Compaction failures", "compaction_failures"), ("Repetition-loop stops", "repetition_loops")):
         metric("Reliability", label, key)
-    row("Reliability", "Execution success rate", formatted(stats["success_rate"], suffix="%", precision=1),
-        "Completed runs divided by completed and failed runs.")
-    row("Reliability", "Task success rate", formatted(stats["fulfillment_rate"], suffix="%", precision=1),
-        "Verified deliveries divided by verified deliveries and known unfinished assignments. Covers tasks with measured fulfillment.")
+    completion_label = "Run completion rate"
+    completion_rate = formatted(stats["success_rate"], suffix="%", precision=1)
+    row("Reliability", completion_label, completion_rate,
+        "Completed runs divided by completed and failed runs. A completed run can report unfinished work.")
 
     summary = []
     for identity, label, value in (("tokens", "Reported tokens", formatted(stats["total_tokens"])),
             ("cache", "Cache hit rate", formatted(stats["cache_hit_rate"], suffix="%", precision=1)),
             ("cost", "Estimated token cost", cost_text(cost)),
             ("context", "Context usage", formatted(utilization, suffix="%", precision=1)),
-            ("success", "Task success rate", formatted(stats["fulfillment_rate"], suffix="%", precision=1))):
+            ("success", completion_label, completion_rate)):
         summary.append({"kind": "card", "id": f"card_{identity}", "children": [
             {"kind": "metric", "id": identity, "label": label, "value": value}]})
     sections = ("Overview", "Tokens & Cache", "Context & Compaction", "Performance", "Reliability")

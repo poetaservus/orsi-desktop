@@ -63,7 +63,24 @@ def test_missing_usage_never_becomes_zero_and_empty_conversation_is_valid():
     empty = aggregate_conversation({})
     assert empty["model_requests"] == empty["total_tokens"] == 0
     assert empty["success_rate"] is None and empty["cache_hit_rate"] is None
-    assert status_document(empty).title == "O.R.S.I. Status"
+    doc = status_document(empty)
+    assert doc.title == "O.R.S.I. Status"
+    rows = {r["metric"]: r["value"] for r in doc.datasets[0].rows}
+    assert rows["Run completion rate"] == "Unavailable"
+
+
+def test_dashboard_rate_uses_recorded_runtime_outcomes():
+    turns = [{"outcome": outcome} for outcome in (
+        {"status": "completed", "fulfillment": "unknown"},
+        {"status": "incomplete", "fulfillment": "unfinished"},
+        {"status": "timed_out"},
+        {"status": "cancelled"},
+        None,
+    )]
+    doc = status_document(aggregate_conversation({"turns": turns}))
+    rows = {r["metric"]: r["value"] for r in doc.datasets[0].rows}
+    assert rows["Completed task runs"] == "2" and rows["Failed task runs"] == "1"
+    assert rows["Run completion rate"] == "66.7%"
 
 
 def test_repeated_request_ids_are_not_double_counted():
@@ -419,6 +436,9 @@ def test_populated_gui_uses_reported_context_and_bypasses_unready_attachments(qt
         rows = {r["metric"]: r["value"] for r in panel.document.datasets[0].rows}
         assert rows["Context usage"] == "120" and rows["Context capacity"] == "16,000"
         assert rows["User requests"] == rows["Model requests (recorded)"] == "1"
+        assert rows["Run completion rate"] == "100.0%"
+        value, = [widget.text() for node, widget in panel.displays if node.id == "success"]
+        assert value == "100.0%"
         assert window.operation_review_button.isEnabled() == review_enabled
         assert len(model.requests) == 1 and service.store.path.read_bytes() == original
         assert window.attachment_tray.count == 1
