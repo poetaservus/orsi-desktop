@@ -1,5 +1,4 @@
-"""Fixed-category completion diagnostics; no response bodies, receipt IDs or paths."""
-import logging
+"""Compatibility for saved completion review diagnostics."""
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -9,7 +8,6 @@ ReviewFailureReason = Literal['json_invalid', 'schema_invalid', 'remaining_inval
                              'size_limit', 'tool_proposal', 'evidence_invalid', 'unknown']
 _REASONS = {'json_invalid', 'schema_invalid', 'remaining_invalid', 'goal_mismatch',
             'size_limit', 'tool_proposal', 'evidence_invalid', 'unknown'}
-log = logging.getLogger(__name__)
 
 
 class ReviewFailure(BaseModel):
@@ -30,12 +28,3 @@ def safe_review_event(value):
         number = value.get(key)
         result[key] = number if type(number) is int and 0 <= number <= 2_000_000 else None
     return result
-
-
-def record_review_event(phase, reason, *, model_request, response_chars, receipt_count, failure_count):
-    value = safe_review_event(dict(phase=phase, reason=reason, model_request=model_request,
-        response_chars=response_chars, receipt_count=receipt_count, failure_count=failure_count))
-    try:
-        log.info('Completion review diagnostic: %s', value, extra={'orsi_completion_review_diagnostic': value})
-    except Exception:
-        pass

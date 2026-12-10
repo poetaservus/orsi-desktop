@@ -7,14 +7,13 @@ import sys
 
 import pytest
 
-from app.agent.contracts import AgentRunStatus, SettledCall
+from app.agent.contracts import AgentRunStatus
 from app.capabilities.contracts import CapabilityResult
 from app.conversation.recovery import recover_context_request
 from app.conversation.result_grounding import grounded_text_read_answer
 from app.inference.openai_metrics import RequestMeasurement, safe_metrics_event
 from app.inference.openai_rate_limits import OpenAIRatePacer
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
-from app.orchestration.completion_claims import unsupported_claims
 from app.orchestration.read_progress import ReadProgress
 from app.settings.cloud import load_cloud_config
 from tests.test_context_recovery import CharacterModel
@@ -162,27 +161,6 @@ def test_public_model_metrics_survive_sanitization_but_private_echo_does_not(mod
     assert safe_metrics_event({**event, "echoed_model": "private-secret-model"})["echoed_model"] is None
 
 
-def test_unsupported_no_tool_completion_gets_one_correction_then_stops(harness):
-    make, app, project, state, policy = harness
-    claim = "The requested file changes and tests are complete."
-    service, runtime, model = make([ModelResponse.text(claim), ModelResponse.text(claim)])
-    result = runtime.run([{"role": "user", "content": "Make the requested changes to two files and run the tests."}],
-        session_id="claim", turn_id="turn-1", portable_root=app, allowed_read_roots=(project,), host_access_policy=policy)
-    assert result.status == AgentRunStatus.INCOMPLETE and result.assistant_text is None
-    assert result.model_requests == 2 and result.capability_calls == 0
-    assert "without supporting current tool receipts" in model.requests[-1][0][-1]["content"]
-
-
-def test_claim_correction_can_report_blocker_without_forcing_tools(harness):
-    make, app, project, state, policy = harness
-    service, runtime, model = make([ModelResponse.text("Tests passed."),
-        ModelResponse.text("I could not run the tests because no test project was supplied.")])
-    result = runtime.run([{"role": "user", "content": "Run the tests"}], session_id="claim",
-        turn_id="turn-1", portable_root=app, host_access_policy=policy)
-    assert result.status == AgentRunStatus.COMPLETED and result.capability_calls == 0
-    assert "could not run" in result.assistant_text
-
-
 def test_question_about_prior_changes_does_not_trigger_new_operations(harness):
     make, app, project, state, policy = harness
     answer = "Updated a.py. Tests passed."
@@ -191,29 +169,3 @@ def test_question_about_prior_changes_does_not_trigger_new_operations(harness):
         turn_id="turn-1", portable_root=app, host_access_policy=policy)
     assert result.status == AgentRunStatus.COMPLETED and result.assistant_text == answer
     assert result.model_requests == 1 and result.capability_calls == 0
-
-
-def receipt(name, output, arguments=None, success=True):
-    c = ModelCapabilityCall(provider_call_id="p", capability=name, arguments=arguments or {})
-    r = CapabilityResult(call_id="r", capability=name, success=success, output=output, duration_ms=0)
-    return SettledCall(provider_message_id="m", call=c, result=r)
-
-
-def test_passed_check_claim_needs_current_matching_receipt():
-    passed = receipt("project.verify", {"passed": True}, {"kind": "test"})
-    saved = receipt("filesystem.write_text", {"path": "a.py", "sha256": "b" * 64})
-    assert unsupported_claims("Updated a.py. Tests passed.", [saved, passed]) == ()
-    assert unsupported_claims("Updated a.py. Tests passed.", [passed, saved]) == ("completed tests",)
-    assert unsupported_claims("Tests passed.", [receipt("project.verify", {"passed": False}, {"kind": "test"})])
-    assert unsupported_claims("Tests passed.", [receipt("project.verify", {"passed": True}, {"kind": "build"})])
-    assert unsupported_claims("Tests passed.", [receipt("shell.run", {"command_completed": True,
-        "command_succeeded": True}, {"command": "Get-Location"})])
-    assert unsupported_claims("Tests passed.", [], request_text="Fix the files, then report what did you change.")
-
-
-@pytest.mark.parametrize("answer", ["I have not changed any files. Tests were not run.",
-    "If tests pass, you can save the file.", "You should run the tests.",
-    '> Tests passed.\nThis was the earlier claim.', 'Example:\n```text\nTests passed.\n```',
-    'The answer is 42.'])
-def test_normal_answers_negation_and_examples_need_no_operation_receipts(answer):
-    assert unsupported_claims(answer, []) == ()

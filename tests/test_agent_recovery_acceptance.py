@@ -8,7 +8,6 @@ from app.capabilities.contracts import CapabilityErrorCode, CapabilityExecutionE
 from app.inference.cloud_errors import CloudErrorCode, CloudInferenceError
 from app.inference.completion import CompletionMetadata
 from app.inference.protocol import ModelResponse, model_capability_calls_message, model_capability_result_message
-from app.orchestration.deliverables import requested_deliverables
 from app.orchestration.store import RunStore
 from app.security.host_access import HostAccessPolicy
 from app.settings.agent import AgentFeatureConfig
@@ -191,33 +190,3 @@ def test_provider_recovery_runs_once_for_an_unfinished_reply(recovery_app, trans
     assert len(model.requests) == 3 and len(outcome.settled_calls) == 1
     assert len(model.summaries) == int(transient == "context")
     assert not forbidden.exists()
-
-
-@pytest.mark.parametrize(("user_text", "paths"), [
-    ("Read source.txt and create a report at C:/Work/Delivery/report.txt.", ("C:/Work/Delivery/report.txt",)),
-    ("Copy source.txt to output/report.txt. Then inspect template.docx.", ("output/report.txt",)),
-    ("Required deliverables:\n- Final report \x60delivery/report.md\x60\n- Finance \x60model.xlsx\x60\n\nSources:\n- original.csv",
-     ("delivery/report.md", "model.xlsx")),
-    ("Do not create example.txt. Read source.pdf.", ()),
-    ("Write the summary using source.docx.", ()),
-    ("Create a note at 'C:/My Work/final report.txt'.", ("C:/My Work/final report.txt",)),
-    ("Use an existing source file named report.txt.", ()),
-])
-def test_explicit_delivery_scope(user_text, paths):
-    assert requested_deliverables(user_text) == paths
-
-
-def test_bare_final_cannot_complete_when_expected_files_lack_evidence(recovery_app):
-    make, args, source = recovery_app
-    report = source.parent / "report.txt"
-    runtime, model = make([lookup(source), ModelResponse.text("Done.")])
-    outcome = runtime.run([{"role": "user", "content": f"Find the source and create a report at {report}."}], **args)
-    assert outcome.status == AgentRunStatus.INCOMPLETE and outcome.assistant_text is None
-    assert len(model.requests) == 2 and len(outcome.settled_calls) == 1
-    assert outcome.completion.unverified_claims == ("required_output_files",)
-    assert outcome.partial_text.startswith("Done.\n\n")
-    assert "report.txt" in outcome.partial_text and not report.exists()
-    from app.inference.request_report import request_evidence
-    stored, _ = runtime.retained_turn(args["session_id"], args["turn_id"])
-    assert stored == outcome
-    assert request_evidence(stored.completion)["unverified_claims"] == ["required_output_files"]

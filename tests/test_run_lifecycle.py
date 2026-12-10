@@ -24,6 +24,108 @@ from tests.test_openai_streaming import Stream, encode, events, make_engine, str
 from tests.test_openai_tools import function
 
 
+@pytest.mark.parametrize(("requested_binary", "test_failed"), [(False, False), (True, False), (False, True)],
+                         ids=("historical-test", "missing-deliverable", "failed-unit-test"))
+def test_final_reply_reports_historical_results_and_later_failures(make_engine, tmp_path, monkeypatch,
+                                                                    requested_binary, test_failed):
+    from app.capabilities.shell_run import ShellRunArguments
+    from app.inference.completion import CompletionText
+    from app.ui.chat import ChatView
+
+    app = QApplication.instance() or QApplication([])
+    application, project = tmp_path / "application", tmp_path / "project"
+    application.mkdir()
+    project.mkdir()
+    source = project / "probe.rs"
+    later_test = "After the edit, one unit test failed. " if test_failed else (
+        "After the edit, compilation failed, so the later test run never got to execute its tests. ")
+    test_output = "test result: FAILED. 1 passed, 1 failed" if test_failed else "compilation failed"
+    answer = (
+        "The application is incomplete and is not launchable. I saved the source.\n\n"
+        "**What I verified:** An earlier `cargo test --jobs 1` run passed two unit tests. "
+        f"{later_test}"
+        "The separate build failed too. There is no binary to launch or visually inspect."
+    )
+    operations = [
+        ("shell.run", ShellRunArguments(command="cargo test --jobs 1", workdir=str(project)).model_dump()),
+        ("filesystem.write_text", {"path": str(source), "text": "fn main() {}\n",
+                                    "reversal_reason": None, "repair_diagnosis": None}),
+        ("shell.run", ShellRunArguments(command="cargo test --jobs 1", workdir=str(project)).model_dump()),
+        ("shell.run", ShellRunArguments(command="cargo build", workdir=str(project)).model_dump()),
+    ]
+    requests, executions = [], []
+
+    def handle(request):
+        body = json.loads(request.content)
+        index = len(requests)
+        requests.append(body)
+        if index < len(operations):
+            name, arguments = operations[index]
+            payload = response(id=f"resp_{index}", output=[function(definitions[name], arguments, call_id=f"call_{index}")])
+        else:
+            assert index == len(operations)
+            results = [json.loads(item["output"]) for item in body["input"] if item.get("type") == "function_call_output"]
+            shell_results = [item["output"] for item in results if item["capability"] == "shell.run"]
+            assert [item["exit_code"] for item in shell_results] == [0, 101, 101]
+            assert "2 passed" in shell_results[0]["output"]
+            assert [item["output"] for item in shell_results[1:]] == [test_output, "compilation failed"]
+            payload = response(answer, id=f"resp_{index}")
+        return streaming_response(Stream(events(payload)))
+
+    def shell_receipt(arguments, context):
+        executions.append(arguments.command)
+        earlier = len(executions) == 1
+        outputs = ("test result: ok. 2 passed", test_output, "compilation failed")
+        return {"command_completed": True, "command_succeeded": earlier, "exit_code": 0 if earlier else 101,
+                "stop_reason": None, "owned_processes_released": True,
+                "output": outputs[len(executions) - 1]}
+
+    engine = make_engine(handle)
+    policy = HostAccessPolicy.full_local(application_root=application, user_home=tmp_path, acknowledged=True)
+    runtime = build_agent_runtime(engine, config=AgentFeatureConfig(filesystem_stat_enabled=True,
+        filesystem_write_text_enabled=True, shell_run_enabled=True, full_local_read_enabled=True),
+        portable_root=application, state_directory=application / "state", host_access_policy=policy)
+    definitions = {definition.name: definition for definition in runtime.registry.model_definitions()}
+    monkeypatch.setattr(runtime.registry.resolve("shell.run"), "execute", shell_receipt)
+    approvals = []
+
+    def approve(record):
+        approvals.append(record.capability)
+        runtime.resolve_approval(record.approval_id, True)
+
+    runtime.set_approval_requester(approve)
+    service = ConversationService(engine, ConversationStore(application / "state" / "chat.json"),
+        agent_runtime=runtime, portable_root=application, allowed_read_roots=(project,), host_access_policy=policy)
+    objective = f"Build the application and deliver its package at {project / 'application.zip'}." if requested_binary else (
+        "Build the application and report the results.")
+    worker = ConversationWorker(service, objective)
+    replies, errors = [], []
+    worker.finished.connect(replies.append)
+    worker.failed.connect(errors.append)
+    chat = ChatView()
+    try:
+        worker.run()
+        worker.run()
+        assert len(requests) == 5 and not errors and replies == [answer]
+        assert len(executions) == 3 and approvals == [name for name, _ in operations]
+        assert source.read_text(encoding="utf-8") == "fn main() {}\n"
+        reopened = ConversationStore(service.store.path)
+        turn, = reopened.turns()
+        assert worker.status == turn.outcome.status == AgentRunStatus.COMPLETED
+        assert turn.outcome.model_requests == 5 and len(turn.settled_calls) == 4
+        assert [item.result.output["exit_code"] for item in turn.settled_calls
+                if item.call.capability == "shell.run"] == [0, 101, 101]
+        assert [item.content for item in reopened.visible_messages() if item.role == "assistant"] == [answer]
+        saved = reopened.visible_messages()[-1]
+        chat.add_message("Agent", CompletionText(saved.content, saved.completion, saved.completion_history), saved.stopped)
+        assert chat._messages[-1].completion_label is None
+        assert reopened.agent_messages(openai_replay=True)[-1]["content"] == answer
+    finally:
+        chat.close()
+        service.shutdown()
+        app.processEvents()
+
+
 def test_completed_provider_call_with_uncertain_action_has_separate_turn_status(make_engine, tmp_path, monkeypatch):
     """The last of 24 completed HTTP requests contains an action with no valid result."""
     app = QApplication.instance() or QApplication([])
@@ -80,7 +182,7 @@ def test_completed_provider_call_with_uncertain_action_has_separate_turn_status(
         assert path.read_text(encoding="utf-8") == "after"
         assert last["outcome"] == "completed" and last["finish_reason"] == "stop"
         assert last["observed_function_call"] is True and last["terminal_reason"] == "none"
-        assert last["failure_reason"] is last["local_stop_reason"] is None and last["unverified_claims"] == []
+        assert last["failure_reason"] is last["local_stop_reason"] is None
         assert report["final"] == last
         assert report["turn"]["local_stop_reason"] == "action_outcome_unknown"
         assert turn.outcome.status.value == worker.status.value == "action_outcome_unknown"
@@ -93,14 +195,13 @@ def test_completed_provider_call_with_uncertain_action_has_separate_turn_status(
         service.shutdown()
 
 
-@pytest.mark.parametrize(("tool_count", "verified"), [(0, False), (23, True), (104, False), (104, True)],
-                         ids=["unsupported", "24-requests", "long-unsupported", "long-recovered"])
-def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count, verified):
+@pytest.mark.parametrize("tool_count", [0, 23, 104], ids=["text-only", "24-requests", "long-recovered"])
+def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count):
     app = QApplication.instance() or QApplication([])
     requests, streams = [], []
-    recovered = verified and tool_count > 23
+    recovered = tool_count > 23
     proposal = ("The first file was missing. I inspected the remaining files." if recovered else
-                "I inspected all the files." if verified else "Tests completed. All checks passed.")
+                "I inspected all the files." if tool_count else "No files were supplied.")
 
     def handle(request):
         index = len(requests)
@@ -130,11 +231,11 @@ def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count, ve
         portable_root=tmp_path, allowed_read_roots=(tmp_path,), host_access_policy=policy)
     worker = ConversationWorker(service, "Inspect the project files and report the checks.")
     previews, replies, errors, late_cancellations = [], [], [], []
-    if verified:
-        def cancel_at_finalization(event):
-            if event.phase == ProgressPhase.FINALIZE:
-                late_cancellations.append(service.cancel_current_task())
-        worker.progress.connect(cancel_at_finalization)
+    def cancel_at_finalization(event):
+        if event.phase == ProgressPhase.FINALIZE:
+            late_cancellations.append(service.cancel_current_task())
+
+    worker.progress.connect(cancel_at_finalization)
     worker.text_updated.connect(previews.append)
     worker.finished.connect(replies.append)
     worker.failed.connect(errors.append)
@@ -147,9 +248,7 @@ def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count, ve
         answer, = replies
         assert not errors and all(proposal not in item for item in previews)
         assert answer == proposal
-        if verified:
-            assert late_cancellations == [True]
-        assert answer.completion.unverified_statements == (() if verified else ("Tests completed.", "All checks passed."))
+        assert late_cancellations == [True]
         reopened = ConversationStore(service.store.path)
         turn, = reopened.turns()
         expected_status = AgentRunStatus.COMPLETED
@@ -172,8 +271,6 @@ def test_agent_publishes_one_final_outcome(make_engine, tmp_path, tool_count, ve
         assert len(settled) == tool_count
         assert len(turn.settled_calls) == tool_count
         assert sum(not call.result.success for call in turn.settled_calls) == int(recovered)
-        expected_claims = set() if verified else {"completed_tests", "passed_checks"}
-        assert set(turn.outcome.completion.unverified_claims) == expected_claims
         published, = [item for item in reopened.visible_messages() if item.role == "assistant"]
         assert not published.stopped and published.content == answer
     finally:
@@ -343,8 +440,7 @@ def test_desktop_multi_tool_completion_and_reopened_history(tmp_path, iteration)
         rendered = [str(message._content) for message in window.chat._messages]
         assert rendered.count(final) == rendered.count(followup) == 1
         message = next(item for item in window.chat._messages if item._content == final)
-        assert "All checks passed." in message.completion_label.text()
-        assert f"The file contains verified-{iteration}." not in message.completion_label.text()
+        assert message.completion_label is None
         reopened = ConversationStore(service.store.path)
         assert [msg.content for msg in reopened.visible_messages() if msg.role == "assistant"] == [final, followup]
     finally:

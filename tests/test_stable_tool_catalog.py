@@ -13,7 +13,6 @@ from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
 from app.security.host_access import HostAccessPolicy
 from app.settings.agent import AgentFeatureConfig
-from tests.fixtures.completion_reviews import ready_review_for
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adapter")
@@ -46,9 +45,6 @@ def test_metadata_turn_keeps_file_mutation_visible_without_executing_it(tmp_path
 
         def respond_with_capabilities(self, messages, capabilities):
             self.cancellation.raise_if_cancelled()
-            review = ready_review_for(messages)
-            if review is not None:
-                return review
             seen.extend(item.name for item in capabilities)
             return ModelResponse.text("Which file?")
 
@@ -79,9 +75,6 @@ class ConfirmationModel(InferenceEngine):
         raise AssertionError("Use the structured tool boundary")
 
     def respond_with_capabilities(self, messages, capabilities):
-        review = ready_review_for(messages)
-        if review is not None:
-            return review
         self.requests.append((messages, tuple(c.name for c in capabilities)))
         latest_user = next(m["content"] for m in reversed(messages) if m["role"] == "user")
         if messages[-1]["role"] == "capability" and not messages[-1]["result"]["success"]:

@@ -65,7 +65,7 @@ def test_local_stop_worker_and_restored_presentation(qt_app):
 def test_provider_incomplete_through_conversation(tmp_path, make_service, reason):
     completion = CompletionMetadata(finish_reason='length', failure_reason=reason, interrupted=True)
     response = ModelResponse.text('Partial provider output').model_copy(update={'completion': completion})
-    service, _, _ = make_service([response], auto_review=False)
+    service, _, _ = make_service([response])
     answer = service.run('Answer this request')
     assert answer.completion.incomplete
     turn = service.store.turns()[-1]

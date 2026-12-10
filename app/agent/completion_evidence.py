@@ -1,4 +1,4 @@
-"""Validate review claims against settled receipts, not the reviewer's assertions."""
+"""Validate historical review records against their saved tool receipts."""
 import os
 from typing import Literal
 
@@ -54,16 +54,8 @@ def receipt_claim(item):
     return 'unverified'
 
 
-def evidence_catalog(calls, goal=None):
-    return [{'call_id': item.result.call_id, 'capability': item.call.capability,
-             'observed': 'unverified' if goal is not None and any(check.call_id == item.result.call_id and check.stale
-                 for check in goal.verification) else receipt_claim(item),
-             'superseded_by': goal.superseded_verification.get(item.result.call_id) if goal is not None else None}
-            for item in review_receipts(calls)]
-
-
 def compile_review_evidence(goal, calls, *, ledger_version=1):
-    """The runtime owns receipt bookkeeping; the model assesses task coverage."""
+    """Reconstruct the ledger attached to historical review records."""
     entries = []
     office = office_evidence(calls) if ledger_version == 2 else {}
     for item in review_receipts(calls, ledger_version=ledger_version):

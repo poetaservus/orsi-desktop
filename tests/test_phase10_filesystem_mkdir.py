@@ -27,10 +27,6 @@ class PlannerMkdirModel(InferenceEngine):
         return "Conversation only."
 
     def respond_with_capabilities(self, messages, capabilities):
-        from tests.fixtures.completion_reviews import ready_review_for
-        review = ready_review_for(messages)
-        if review is not None:
-            return review
         latest = messages[-1]
         if latest.get("role") == "capability":
             return ModelResponse.text(_render_result(latest["result"]))
@@ -123,10 +119,6 @@ class NaturalLanguageMkdirPlanner(InferenceEngine):
         return "Conversation only."
 
     def respond_with_capabilities(self, messages, capabilities):
-        from tests.fixtures.completion_reviews import ready_review_for
-        review = ready_review_for(messages)
-        if review is not None:
-            return review
         self.requests.append(messages)
         latest = messages[-1]
         if latest.get("role") == "capability":

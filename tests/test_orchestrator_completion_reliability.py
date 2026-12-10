@@ -1,7 +1,6 @@
 """Recovery, original-byte evidence and receipt-bound completion regressions."""
 from copy import deepcopy
 import hashlib
-import json
 
 import pytest
 
@@ -9,7 +8,7 @@ from app.agent.completion_evidence import validate_review_evidence
 from app.agent.contracts import AgentRunResult, AgentRunStatus, SettledCall
 from app.agent.goals import TaskGoal, observe_goal, replay_goal, verification_report
 from app.agent.source_evidence import source_read_proof
-from app.agent.task_completion import CompletionReview, completion_review_schema, completion_review_message
+from app.agent.task_completion import CompletionReview
 from app.capabilities.contracts import CapabilityResult
 from app.capabilities.filesystem_read_text import FilesystemReadTextCapability
 from app.capabilities.project_verification import ProjectInspectCapability
@@ -19,7 +18,6 @@ from app.inference.protocol import ModelCapabilityCall, ModelResponse
 from app.security.permissions import PermissionGate, PermissionRule, PermissionDecision
 from tests.test_agent_runtime import build_runtime, run, capability_call, EchoCapability
 from tests.test_filesystem_read_text import context
-from tests.test_bounded_edit_recovery import make_service
 
 
 def settled(name, args, output, identity='receipt-1', *, success=True):
@@ -223,43 +221,8 @@ def test_inspection_errors_name_the_actual_step_rule(tmp_path, step, message):
     assert not result.success and message in result.error.message
 
 
-def test_live_schema_keeps_receipt_bookkeeping_in_runtime_and_old_history_remains_readable():
-    schema = completion_review_schema([completion_review_message(TaskGoal(goal_id='turn-1', objective='Report'), None)])
-    assert set(schema['required']) == {'goal_id', 'status', 'remaining'}
-    assert 'evidence' not in schema['properties']
+def test_legacy_review_without_a_receipt_ledger_remains_readable():
     assert CompletionReview.model_validate_json('{"goal_id":"turn-1","status":"ready","remaining":[]}').evidence == ()
-
-
-def test_completion_recovery_renews_after_real_edits(tmp_path, make_service):
-    from tests.test_bounded_edit_recovery import read, edit
-    from tests.test_current_task_completion import review as response_review
-    path = tmp_path / 'stages.txt'
-    path.write_text('stage=0')
-    replies = [ModelResponse.text('I will perform the requested stages.')]
-    for index in range(5):
-        replies.extend([response_review('continue', [f'Perform stage {index + 1}']),
-            read(index * 2 + 1, path), edit(index * 2 + 2, path, f'stage={index}', f'stage={index + 1}'),
-            ModelResponse.text(f'Stage {index + 1} saved; tests unrun.')])
-    replies.append(response_review())
-    service, _, approvals = make_service(replies, auto_review=False)
-    service.run('Complete five stages in stages.txt; skip tests.')
-    assert service._turn_result.status == AgentRunStatus.COMPLETED
-    assert service._turn_result.semantic_corrections == 5
-    assert path.read_text() == 'stage=5' and len(approvals) == 5
-
-
-def test_completion_without_delivery_progress_retains_the_missing_output(tmp_path):
-    replies = [ModelResponse.text('I plan to do the work.'), ModelResponse.text('Still planning the work.')]
-    runtime, model, _, _, _ = build_runtime(tmp_path, replies)
-    try:
-        objective = 'Create the delivery file report.txt.'
-        outcome = runtime.run([{'role': 'user', 'content': objective}], session_id='session', turn_id='turn-1',
-            portable_root=tmp_path, allowed_read_roots=(tmp_path,), goal_request=objective)
-        assert outcome.status == AgentRunStatus.INCOMPLETE and len(model.requests) == 2
-        assert 'report.txt' in outcome.partial_text
-        assert outcome.completion.unverified_claims == ("required_output_files",)
-    finally:
-        runtime.shutdown()
 
 
 def test_native_status_wait_observes_a_quiet_job_completion(tmp_path):
@@ -283,7 +246,7 @@ def test_review_cannot_turn_a_failed_command_into_success():
     validate_review_evidence(review({'call_id': 'job', 'claim': 'completed'}), goal, [job])
 
 
-def test_runtime_attaches_inspection_receipt_without_model_ledger_or_tool_replay(tmp_path):
+def test_runtime_persists_inspection_receipt_without_tool_replay(tmp_path):
     from app.capabilities.project_verification import ProjectInspectionArguments
     from tests.test_agent_runtime import ScriptedModel
     class Inspect(EchoCapability):
@@ -295,8 +258,7 @@ def test_runtime_attaches_inspection_receipt_without_model_ledger_or_tool_replay
             return {'project_path': args.project_path, 'passed': True, 'inspection_complete': True}
     call = ModelResponse.calls((ModelCapabilityCall(provider_call_id='inspect', capability='project.inspect',
         arguments={'project_path': str(tmp_path), 'kind': 'browser', 'url': 'http://localhost/'}),))
-    model = ScriptedModel([call, ModelResponse.text('The requested inspection passed.'),
-        ModelResponse.text('{"goal_id":"turn-1","status":"ready","remaining":[]}')], auto_review=False)
+    model = ScriptedModel([call, ModelResponse.text('The requested inspection passed.')])
     runtime, _, tool, _, _ = build_runtime(tmp_path, [], capability=Inspect(), model=model)
     runtime.permission_gate = PermissionGate((PermissionRule('inspect', PermissionDecision.ALLOW,
         permission=tool.permission, capability_pattern=tool.name),))
@@ -304,18 +266,13 @@ def test_runtime_attaches_inspection_receipt_without_model_ledger_or_tool_replay
         outcome = runtime.run([{'role': 'user', 'content': 'Inspect this preview'}], session_id='session', turn_id='turn-1',
             portable_root=tmp_path, allowed_read_roots=(tmp_path,), goal_request='Inspect this preview')
         assert outcome.status == AgentRunStatus.COMPLETED and outcome.protocol_failures == 0
-        assert len(tool.values) == len(outcome.settled_calls) == 1 and len(model.requests) == 3
-        assert outcome.completion_review.evidence[0].claim == 'passed'
+        assert len(tool.values) == len(outcome.settled_calls) == 1 and len(model.requests) == 2
         store = ConversationStore(tmp_path / 'review.json')
         turn = store.begin_turn('Inspect this preview')
         store.start_goal(turn)
         store.finish_turn(turn, outcome)
-        assert ConversationStore(store.path).turns()[0].outcome.completion_review == outcome.completion_review
-        payload = json.loads(store.path.read_text())
-        payload['turns'][0]['outcome']['completion_review']['evidence'][0]['call_id'] = 'unknown'
-        store.path.write_text(json.dumps(payload))
-        from app.conversation.store import TurnHistoryError
-        with pytest.raises(TurnHistoryError):
-            ConversationStore(store.path)
+        restored, = ConversationStore(store.path).turns()
+        assert tuple(restored.settled_calls) == outcome.settled_calls
+        assert restored.settled_calls[0].result.output["passed"] is True
     finally:
         runtime.shutdown()

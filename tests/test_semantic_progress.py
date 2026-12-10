@@ -39,16 +39,16 @@ def test_progress_is_sparse_correlated_and_never_reopens_a_finished_run():
     for second in range(1, 100):
         assert advance(Phase.PREPARE, second) is None
     assert advance(Phase.WORK, 101)
-    assert advance(Phase.REVIEW, 102) is None
+    assert advance(Phase.FINALIZE, 102) is None
     assert progress.flush(now=112) is None
-    assert progress.flush(now=113) == Phase.REVIEW  # Coalesced phase cannot stay stale indefinitely.
-    assert advance(Phase.REVIEW, 120, task="other") is None
-    assert advance(Phase.REVIEW, 120, run="old") is None
-    assert advance(Phase.REVIEW, 120) is None
+    assert progress.flush(now=113) == Phase.FINALIZE  # Coalesced phase cannot stay stale indefinitely.
+    assert advance(Phase.WORK, 120, task="other") is None
+    assert advance(Phase.WORK, 120, run="old") is None
+    assert advance(Phase.FINALIZE, 120) is None
     progress.waiting = True
     assert advance(Phase.WORK, 140) is None
     progress.waiting = False
-    assert advance(Phase.WORK, 160)  # A review can legitimately return to work.
+    assert advance(Phase.WORK, 160)
     assert advance(Phase.FINALIZE, 1260)  # Long jobs never gain invented updates.
     assert progress.finish() and not progress.finish()
     assert advance(Phase.WORK, 1300) is None
@@ -107,13 +107,12 @@ def test_worker_recognizes_retained_cancellation_without_cancellation_text_metad
         service.shutdown()
 
 
-def test_real_tool_success_followed_by_failed_completion_review_is_only_a_stop(app, tmp_path):
+def test_real_tool_success_followed_by_provider_failure_retains_the_receipt(app, tmp_path):
     target = tmp_path / "sample.txt"
     target.write_text("sample", encoding="utf-8")
     call = ModelResponse.calls((ModelCapabilityCall(provider_call_id="stat-1", capability="filesystem.stat",
         arguments={"path": str(target)}),))
-    model = ScriptedModel([call, ModelResponse.text("Done."),
-        RuntimeError("private provider error")], auto_review=False)
+    model = ScriptedModel([call, RuntimeError("private provider error")])
     runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True),
         portable_root=tmp_path, state_directory=tmp_path / "state")
     service = ConversationService(model, ConversationStore(tmp_path / "chat.json"),
@@ -125,9 +124,9 @@ def test_real_tool_success_followed_by_failed_completion_review_is_only_a_stop(a
     try:
         worker.run()
         assert service.store.turns()[0].settled_calls[0].result.success
-        assert Phase.REVIEW in [event.phase for event in phases]
+        assert Phase.WORK in [event.phase for event in phases]
         assert failed and worker.attention == "error" and service.turn_status != "completed"
-        assert len(model.requests) == 3
+        assert len(model.requests) == 2
     finally:
         service.shutdown()
 
@@ -195,7 +194,7 @@ def test_two_workers_keep_raw_details_separate_and_deliver_phases_on_gui_thread(
             assert window.chat.technical_details.isHidden()
             window._stream_preview("A proposed answer")
             assert window.chat.activity_label.text() == "I'm working through the requested task."
-            window._receive_progress(ProgressEvent("other", "old", Phase.REVIEW))
+            window._receive_progress(ProgressEvent("other", "old", Phase.FINALIZE))
             foreign = ConversationWorker(Service(), "late callback")
             foreign.activity.connect(window._set_working_activity, Qt.ConnectionType.QueuedConnection)
             foreign.finished.connect(window._worker_succeeded, Qt.ConnectionType.QueuedConnection)

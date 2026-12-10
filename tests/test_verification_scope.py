@@ -1,27 +1,7 @@
 from app.agent.goals import TaskGoal, observe_goal, verification_report
 from app.agent.contracts import SettledCall
-from app.agent.task_completion import completion_review_message, completion_review_schema
 from app.inference.protocol import ModelCapabilityCall
 from app.capabilities.contracts import CapabilityResult
-
-
-def test_review_names_scope_skip_behavior_specific_requirements_and_frame_limits():
-    goal = TaskGoal(goal_id='turn-1',objective='Fix the animation; skip browser verification.')
-    message = completion_review_message(goal,None)
-    text = message['content']
-    assert 'Honor explicit instructions to skip browser verification' in text
-    assert 'specific unmet user requirement' in text
-    assert 'same state' in text and 'immediate upward scrolling' in text
-    assert 'screenshot cannot establish smooth frame delivery' in text
-    assert completion_review_schema([message])['properties']['goal_id']['enum'] == ['turn-1']
-
-
-def test_summary_scope_reports_findings_without_requiring_unrequested_source_repairs():
-    goal = TaskGoal(goal_id='turn-1',objective='Inspect and summarize this project.')
-    for available in (False,True):
-        text = completion_review_message(goal,None,browser_inspection_available=available)['content']
-        assert 'inspection/summary requests, report' in text
-        assert 'only when requested' in text
 
 
 def inspection(output):

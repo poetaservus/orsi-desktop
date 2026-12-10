@@ -2,7 +2,7 @@
 import json
 from typing import get_args
 
-from app.inference.completion import CompletionMetadata, ResponseFailureReason, UnverifiedClaim
+from app.inference.completion import CompletionMetadata, ResponseFailureReason
 from app.inference.openai_metrics import safe_metrics_event
 
 _FINISHES = {"stop", "tool_calls", "length", "content_filter", "cancelled", "error", "refusal",
@@ -12,7 +12,6 @@ _STOPS = {"repeated_call", "semantic_correction_limit", "incomplete", "cancelled
           "step_limit", "capability_call_limit", "protocol_failure_limit", "model_request_limit",
           "approval_required", "transcript_limit", "context_limit", "model_unavailable", "internal_failure",
           "action_outcome_unknown"}
-_CLAIMS = set(get_args(UnverifiedClaim))
 
 
 def _label(value, allowed):
@@ -30,9 +29,6 @@ def request_evidence(completion: CompletionMetadata):
                 observed_function_call=completion.observed_function_call if type(completion.observed_function_call) is bool else None)
     if metrics is None:
         safe["request_phase"] = _label(completion.request_phase, {"reply", "completion_review", "image_generation", "context_compaction"}) or "unknown"
-    claims = completion.unverified_claims
-    safe["unverified_claims"] = list(dict.fromkeys(value for value in claims[:len(_CLAIMS)]
-        if isinstance(value, str) and value in _CLAIMS)) if isinstance(claims, (tuple, list)) else []
     used, allowance = safe["output_tokens"], safe["effective_output_tokens"]
     safe["output_limit_below_sent_allowance"] = (used < allowance if safe["failure_reason"] == "output_limit"
         and used is not None and allowance is not None else None)
@@ -49,11 +45,11 @@ def request_report(completion: CompletionMetadata, history=()):
     final = next((record for record in reversed(records)
                   if summary["request_id"] is not None and record["request_id"] == summary["request_id"]), None)
     if final is None:
-        final = dict(summary, local_stop_reason=None, unverified_claims=[])
+        final = dict(summary, local_stop_reason=None)
         if final["finish_reason"] in {"agent_task_unfinished", "agent_recovery_stop", "agent_budget_limit"}:
             final["finish_reason"] = None  # The original provider finish may be absent from older records.
-    return json.dumps({"schema": "orsi.request-report.v2", "history_available": bool(records),
+    return json.dumps({"schema": "orsi.request-report.v3", "history_available": bool(records),
                        "recorded_requests": len(records) if records else None,
                        "reported_usage_sum": totals, "final": final,
-                       "turn": {key: summary[key] for key in ("local_stop_reason", "unverified_claims")},
+                       "turn": {"local_stop_reason": summary["local_stop_reason"]},
                        "requests": records}, indent=2, allow_nan=False)

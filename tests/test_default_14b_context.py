@@ -30,10 +30,6 @@ class AdmissionRecorder(InferenceEngine):
         return "Hello."
 
     def respond_with_capabilities(self, messages, capabilities):
-        from tests.fixtures.completion_reviews import ready_review_for
-        review = ready_review_for(messages)
-        if review is not None:
-            return review
         self.requests.append((messages, tuple(capabilities)))
         return ModelResponse.text("Hello.")
 

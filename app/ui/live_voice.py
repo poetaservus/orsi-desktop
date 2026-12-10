@@ -19,7 +19,6 @@ log = logging.getLogger(__name__)
 _PHASES = {
     ProgressPhase.PREPARE: "Preparing the admitted request.",
     ProgressPhase.WORK: "The existing agent is working on the request.",
-    ProgressPhase.REVIEW: "Checking the outcome against the request.",
     ProgressPhase.FINALIZE: "Settling the result.",
 }
 _TRANSCRIPT_TIMEOUT = 3.0

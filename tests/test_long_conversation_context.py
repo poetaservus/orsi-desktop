@@ -131,7 +131,7 @@ def test_unfit_standing_constraints_are_explicitly_unfit_not_silently_dropped(tm
     assert [m for m in result.messages if m["role"] == "user"] == [m for m in messages if m["role"] == "user"]
 
 
-def test_recorded_remaining_work_stays_literal_under_compaction_pressure(tmp_path):
+def test_stopped_turn_keeps_its_execution_reason_under_compaction_pressure(tmp_path):
     from tests.test_context_recovery import exchange
     store = ConversationStore(tmp_path / "chat.json")
     request = "Finish the scroll repair when approval is available."
@@ -150,4 +150,6 @@ def test_recorded_remaining_work_stays_literal_under_compaction_pressure(tmp_pat
     messages.append({"role": "user", "content": "Current request: fix broken references."})
     result = recover_context_request(CharacterModel(), messages)
     assert result.compacted and result.budget.fits
-    assert frame in result.messages and remaining[0] in frame["content"]
+    assert frame in result.messages and "Approval denied." in frame["content"]
+    assert remaining[0] not in frame["content"]
+    assert store.recall_turn(turn)["remaining"] == list(remaining)

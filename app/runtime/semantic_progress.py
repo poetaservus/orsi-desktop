@@ -12,7 +12,6 @@ from time import monotonic
 class ProgressPhase(StrEnum):
     PREPARE = "prepare"
     WORK = "work"
-    REVIEW = "review"
     FINALIZE = "finalize"
 
 

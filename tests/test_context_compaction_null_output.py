@@ -67,7 +67,7 @@ class PressureModel(RoomyScriptedModel):
     max_response_tokens=512
 
     def __init__(self):
-        super().__init__([], auto_review=False)
+        super().__init__([])
         self.token = None
         self.cancelled = Event()
         self.summaries = []

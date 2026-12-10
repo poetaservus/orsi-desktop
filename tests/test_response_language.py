@@ -214,10 +214,6 @@ def test_real_stat_call_and_skill_keep_protocol_and_unicode_path(tmp_path, fallb
 
         def respond(self, messages):
             self.requests.append((messages, ()))
-            from tests.fixtures.completion_reviews import ready_review_for
-            review = ready_review_for(messages)
-            if review is not None:
-                return json.dumps({"tool": None, "arguments": {}, "response": review.assistant_text})
             if not any("Trusted runtime result" in message.get("content", "") for message in messages):
                 return json.dumps({"tool": "filesystem.stat", "arguments": call.arguments}, ensure_ascii=False)
             return json.dumps({"tool": None, "arguments": {}, "response": "Rendben."})

@@ -6,7 +6,6 @@ import pytest
 
 from app.agent.contracts import AgentRunStatus
 from app.conversation.orchestrator import ConversationService
-from app.conversation.status_dashboard import status_document
 from app.conversation.store import ConversationStore
 from app.inference.completion import CompletionMetadata
 from app.inference.engine import InferenceEngine, InferenceUnavailable
@@ -61,7 +60,7 @@ def test_denied_restoration_uses_revision_evidence(tmp_path, make_service, kind,
     body = "The initial edit remains saved." if followup in {None, "read"} else "Applied the correction."
     replies.append(final(body))
     service, model, _ = make_service(replies, "cloud" if kind == "cloud-bom" else "local",
-                                     write_enabled=True, auto_review=False)
+                                     write_enabled=True)
     approvals = deny_approval(service, 2)
 
     answer = service.run("Fix the animation.")
@@ -91,7 +90,7 @@ def test_denied_restoration_uses_revision_evidence(tmp_path, make_service, kind,
 
 @requires_windows
 @pytest.mark.parametrize("recovery", ["none", "correction", "independent", "alternative", "optional-denial"])
-def test_verified_delivery_survives_unrelated_failures(tmp_path, make_service, recovery):
+def test_reply_and_delivery_receipt_survive_unrelated_failures(tmp_path, make_service, recovery):
     target, optional = tmp_path / "report.txt", tmp_path / "scratch.txt"
     replies = []
     errors = []
@@ -109,46 +108,44 @@ def test_verified_delivery_survives_unrelated_failures(tmp_path, make_service, r
         errors.append("permission_denied")
     body = "Delivered report.txt. An unrelated historical build failed."
     replies.extend((write(5, target, "output"), final(body)))
-    service, model, _ = make_service(replies, write_enabled=True, auto_review=False)
+    service, model, _ = make_service(replies, write_enabled=True)
     if recovery == "optional-denial":
         deny_approval(service, 1)
 
     assert service.run("Create report.txt.") == body
     outcome = service._turn_result
-    assert outcome.status == AgentRunStatus.COMPLETED and outcome.fulfillment == "verified_delivery"
+    assert outcome.status == AgentRunStatus.COMPLETED and outcome.fulfillment == "unknown"
     assert outcome.execution_completed and len(model.requests) == len(replies) == outcome.inference_requests
     assert [item.result.error.code.value for item in outcome.settled_calls if not item.result.success] == errors
     assert target.read_bytes() == b"output" and not optional.exists()
     stats = service.store.status_snapshot()
-    assert stats["successful"] == stats["completed"] == 1 and stats["fulfillment_rate"] == 100
+    assert stats["completed"] == stats["fulfillment_unknown"] == 1 and stats["successful"] == 0
     if recovery in {"correction", "independent", "alternative"}:
         assert stats["recovered"] == 1
 
 
 @requires_windows
-def test_consecutive_partial_verified_and_uncertain_deliveries(tmp_path, make_service):
+def test_consecutive_replies_preserve_partial_and_finished_reports(tmp_path, make_service):
     saved, missing, preexisting = (tmp_path / name for name in ("report.txt", "summary.txt", "existing.txt"))
     preexisting.write_bytes(b"prior output")
     replies = [write(1, saved, "report"), final("The report is saved. The summary remains outstanding."),
-        final("Only the report is available."), write(4, missing, "summary"), final("Saved the summary."),
+        write(4, missing, "summary"), final("Saved the summary."),
         read(6, preexisting), final("The file was already present.")]
-    service, model, _ = make_service(replies, write_enabled=True, auto_review=False)
+    service, model, _ = make_service(replies, write_enabled=True)
 
     partial = service.run("Create report.txt and summary.txt.")
-    assert "Task unfinished" in partial and "summary.txt" in partial
+    assert partial == "The report is saved. The summary remains outstanding."
     assert saved.read_bytes() == b"report" and not missing.exists()
-    assert service._turn_result.status == AgentRunStatus.INCOMPLETE and service._turn_result.fulfillment == "unfinished"
+    assert service._turn_result.status == AgentRunStatus.COMPLETED and service._turn_result.fulfillment == "unknown"
     assert service.run("Create summary.txt.") == "Saved the summary."
     assert service.run("Create existing.txt.") == "The file was already present."
     assert len(model.requests) == len(replies)
 
     store = ConversationStore(service.store.path)
-    assert [turn.outcome.fulfillment for turn in store.turns()] == ["unfinished", "verified_delivery", "unknown"]
+    assert [turn.outcome.fulfillment for turn in store.turns()] == ["unknown"] * 3
     stats = store.status_snapshot()
-    assert (stats["completed"], stats["successful"], stats["unfinished"], stats["fulfillment_unknown"]) == (3, 1, 1, 1)
-    assert stats["success_rate"] == 100 and stats["fulfillment_rate"] == 50
-    metrics = {row["metric"]: row["value"] for row in status_document(stats).datasets[0].rows}
-    assert metrics["Task success rate"] == "50.0%" and metrics["Execution success rate"] == "100.0%"
+    assert (stats["completed"], stats["successful"], stats["unfinished"], stats["fulfillment_unknown"]) == (3, 0, 0, 3)
+    assert stats["success_rate"] == 100 and stats["fulfillment_rate"] is None
 
 
 def test_informational_chat_and_legacy_completion_remain_unverified(tmp_path):

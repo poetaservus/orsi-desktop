@@ -18,13 +18,13 @@ from app.agent.tool_host import ToolHost, _CallOutcome, _DeadlineCancellationTok
 from app.agent.contracts import AgentRunResult, AgentRunStatus, SettledCall
 from app.agent.edit_progress import EditProgressTracker
 from app.agent.feedback import call_fingerprint, constrained_fallback_messages, failure_result, json_size, protocol_feedback
-from app.agent.progress import RECOVERY_STOP_STATUSES, recovery_stop_progress
+from app.agent.progress import RECOVERY_STOP_STATUSES, recorded_tool_results, recovery_stop_progress
 from app.agent.inspection_images import inspection_image_message, without_inspection_pixels
 from app.capabilities.contracts import PermissionClass, CapabilityErrorCode, CapabilityFailure
 from app.inference.attachments import AttachmentError, has_attachments
 from app.inference.cloud_errors import CLOUD_ACCESS_DENIED, CLOUD_INPUT_BLOCKED, CloudErrorCode
 from app.inference.local_images import has_image_inputs
-from app.inference.completion import CompletionMetadata, MAX_UNVERIFIED_STATEMENTS, MAX_UNVERIFIED_STATEMENT_CHARS
+from app.inference.completion import CompletionMetadata
 from app.inference.protocol import (ModelCapabilityCall, ModelProtocolFailure, ModelProtocolFailureCode, ModelResponse,
     ModelResponseKind, model_capability_calls_message, model_capability_result_message)
 from app.inference.tool_repair import StructuredCallDecodeError, decode_constrained_decision
@@ -34,8 +34,6 @@ from app.runtime.cancellation import CancellationSource, CancellationToken, Link
 from app.orchestration.store import RunStore, RunStateUnavailable, UnresolvedToolWork, command_identity
 from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
 from app.orchestration.inspection import INSPECTION_REPAIR_GUIDANCE, needs_inspection_repair
-from app.orchestration.completion_claims import unsupported_claim_details, completion_handover, recorded_results_summary
-from app.orchestration.deliverables import requested_deliverables, unfulfilled_deliverables
 from app.orchestration.task_outcome import unresolved_denied_reversal
 from app.inference.openai_replay import REPLAY_KEY
 from app.inference.openai_context import InputUsageBoundary, reported_input_tokens
@@ -248,7 +246,6 @@ class AgentRuntime(ToolHost):
             m["content"] for m in reversed(transcript)
             if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
         advertised = {d.name for d in definitions}
-        delivery_requirements = requested_deliverables(current_request)
         guidance = GUIDANCE
         locations = self._host_environment
         tool_paths = None
@@ -405,18 +402,11 @@ class AgentRuntime(ToolHost):
             value = RunContinuation(**values, boundary_revision="pending")
             return value.model_copy(update={"boundary_revision": context_digest(value.model_dump(mode="json", exclude={"boundary_revision"}))})
 
-        def result(status, message=None, text=None, *, unverified_claims=(), statements=(),
-                   partial_text=None, fulfillment=None):
+        def result(status, message=None, text=None, *, partial_text=None, fulfillment=None):
             from app.agent.contracts import CompactionReading
             final = completion
             if status != AgentRunStatus.COMPLETED and fulfillment != "unfinished" and not completion.failure_reason:
                 final = completion.model_copy(update={"local_stop_reason": status.value})
-            if unverified_claims:
-                shown = tuple(statement if len(statement) <= MAX_UNVERIFIED_STATEMENT_CHARS
-                              else statement[:MAX_UNVERIFIED_STATEMENT_CHARS - 1] + "…"
-                              for statement in statements[:MAX_UNVERIFIED_STATEMENTS])
-                final = final.model_copy(update={"unverified_claims": unverified_claims,
-                    "unverified_statements": shown, "additional_unverified_statements": len(statements) - len(shown)})
             outcome = AgentRunResult(status=status, fulfillment=fulfillment,
                 assistant_text=text if status==AgentRunStatus.COMPLETED else None,
                 message=message, partial_text=partial_text, steps=requests, model_requests=requests,
@@ -770,7 +760,7 @@ class AgentRuntime(ToolHost):
                                 return result(AgentRunStatus.INCOMPLETE,
                                     "The cloud provider kept interrupting tool generation. The smaller-operation "
                                     "recovery allowance was exhausted. Settled results are preserved.",
-                                    partial_text=recorded_results_summary(settled))
+                                    partial_text=recorded_tool_results(settled))
                             return result(AgentRunStatus.INCOMPLETE,
                                 "The cloud response still exceeded its output limit after two smaller-operation repairs. "
                                 "The repair allowance was exhausted; settled changes are preserved and no incomplete call was dispatched.")
@@ -782,7 +772,7 @@ class AgentRuntime(ToolHost):
                     if completion.failure_reason == "provider_unavailable" and settled and not partial_text:
                         return result(AgentRunStatus.INCOMPLETE,
                             "The cloud provider could not finish the reply. Earlier tool results are shown below.",
-                            partial_text=recorded_results_summary(settled))
+                            partial_text=recorded_tool_results(settled))
                     message = completion.failure_message
                     if message and completion.observed_function_call:
                         message += " The incomplete tool generation was not executed."
@@ -844,35 +834,15 @@ class AgentRuntime(ToolHost):
                         set_generation_bounds(0)
                     evidence = tuple(item.model_copy(update={"call": execution_call(item.call)}) for item in settled)
                     answer = response.assistant_text
-                    missing = unsupported_claim_details(answer, evidence, request_text=current_request)
-                    claim_labels = tuple(label.replace(" ", "_") for label in missing)
-                    statements = tuple(dict.fromkeys(statement for group in missing.values() for statement in group))
-                    missing_outputs = unfulfilled_deliverables(delivery_requirements, evidence)
-                    if missing_outputs:
-                        remaining = len(missing_outputs)
-                        names = ", ".join(path[:180] for path in missing_outputs[:6])
-                        if remaining > 6:
-                            names += f" and {remaining - 6} more"
-                        handover = ("\n\n" + completion_handover(("required output files",), evidence, delivery_requirements)
-                                    + "\n\nUnverified output files include " + names + ".")
-                        return result(AgentRunStatus.INCOMPLETE, "Required output files still need verification.",
-                            partial_text=(answer + handover)[:1_000_000],
-                            unverified_claims=("required_output_files", *claim_labels), statements=statements,
-                            fulfillment="unfinished")
                     if unresolved_denied_reversal(evidence):
                         return result(AgentRunStatus.INCOMPLETE, "Approval to restore the prior file revision was denied.",
                             partial_text=answer, fulfillment="unfinished")
-                    fulfillment = "unknown"
-                    if delivery_requirements and not unfulfilled_deliverables(
-                            delivery_requirements, evidence, require_publication=True):
-                        fulfillment = "verified_delivery"
                     stopped = check()
                     if stopped is not None:
                         return stopped
-                    if not missing and response_observer is not None and response.openai_response is not None:
+                    if response_observer is not None and response.openai_response is not None:
                         response_observer(message_id, response.openai_response)
-                    return result(AgentRunStatus.COMPLETED, text=answer, fulfillment=fulfillment,
-                        unverified_claims=claim_labels, statements=statements)
+                    return result(AgentRunStatus.COMPLETED, text=answer, fulfillment="unknown")
                 accepted_bounded_generation = bounded_level > 0
                 call_ids=[c.provider_call_id for c in response.capability_calls]
                 if len(set(call_ids))!=len(call_ids):
@@ -1082,7 +1052,7 @@ class AgentRuntime(ToolHost):
                     if outcome.stop_status is not None:
                         if outcome.result is None:
                             store.stop_tool(node_id)
-                        partial = (recorded_results_summary(settled)
+                        partial = (recorded_tool_results(settled)
                                    if outcome.stop_status == AgentRunStatus.ACTION_OUTCOME_UNKNOWN else None)
                         return result(outcome.stop_status, outcome.stop_message, partial_text=partial)
                     if edit_batch and outcome.result is not None and not outcome.result.success:

@@ -99,7 +99,7 @@ def test_clarification_handoff_unlocks_composer_and_retains_interview(tmp_path, 
         "1. What work should it showcase?\n2. Who is the audience?\n3. What style should it use?")
     answers = "Photography, prospective clients, and a minimal monochrome style."
     final = "```text\nCreate a minimal monochrome photography portfolio for prospective clients.\n```"
-    model = RoomyScriptedModel([ModelResponse.text(questions), ModelResponse.text(final)], auto_review=False)
+    model = RoomyScriptedModel([ModelResponse.text(questions), ModelResponse.text(final)])
     model.mode = mode
     service, _ = make_service(tmp_path, model=model, agent=True,
         body="Ask three clarification questions first. After the user answers, write one complete fenced prompt.")

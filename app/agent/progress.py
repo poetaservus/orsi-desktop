@@ -51,6 +51,22 @@ _OPERATIONS = {
 }
 
 
+def recorded_tool_results(settled):
+    """Summarize receipts for an execution stop without interpreting a reply."""
+    if not settled:
+        return "No tool results were recorded for this turn."
+    lines = ["**Recorded tool results**", "", f"- Tool results recorded: {len(settled)}."]
+    failed = sum(not item.result.success for item in settled)
+    if failed:
+        lines.append(f"- Tool results with errors: {failed}.")
+    nonzero = sum(item.call.capability in {"shell.run", "project.verify"}
+                  and type(code := (item.result.output or {}).get("exit_code")) is int and code != 0
+                  for item in settled)
+    if nonzero:
+        lines.append(f"- Command receipts with nonzero exit codes: {nonzero}.")
+    return "\n".join(lines)
+
+
 def work_budget_progress(result: AgentRunResult) -> str:
     counts = Counter(item.call.capability for item in result.settled_calls if item.result.success)
     lines = ["Task paused before completion because its cloud work budget was reached."]

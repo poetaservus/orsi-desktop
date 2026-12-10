@@ -145,7 +145,7 @@ def test_completion_past_former_budget_keeps_one_approved_edit_after_reopen(tmp_
 def test_native_metadata_batch_keeps_each_success_settled(tmp_path):
     calls = tuple(stat_call(f"fixture-{i}.txt", provider_call_id=f"stat-{i}").capability_calls[0]
                   for i in range(7))
-    cloud = ScriptedStatModel([ModelResponse.calls(calls), ModelResponse.text("Done")], auto_review=True)
+    cloud = ScriptedStatModel([ModelResponse.calls(calls), ModelResponse.text("Done")])
     cloud.mode = "cloud"
     cloud.context_length = 131_072
     cloud.max_response_tokens = 512
@@ -204,7 +204,7 @@ def test_local_prompt_and_mutation_guidance_keep_single_calls():
 
 def scripted_model(call_count):
     model = ScriptedStatModel([stat_call(f"fixture-{index}.txt", provider_call_id=f"stat-{index}")
-        for index in range(call_count)] + [ModelResponse.text("Done")], auto_review=True)
+        for index in range(call_count)] + [ModelResponse.text("Done")])
     model.context_length = 131_072
     model.max_response_tokens = 512
     return model

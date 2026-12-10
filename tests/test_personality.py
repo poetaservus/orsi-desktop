@@ -36,10 +36,6 @@ class RequestRecorder(InferenceEngine):
 
     def respond_with_capabilities(self, messages, capabilities):
         self.requests.append((messages, tuple(c.name for c in capabilities)))
-        from tests.fixtures.completion_reviews import ready_review_for
-        review = ready_review_for(messages)
-        if review is not None:
-            return review
         return ModelResponse.text("Rendben.")
 
 

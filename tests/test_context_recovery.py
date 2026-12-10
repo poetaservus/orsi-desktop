@@ -248,10 +248,6 @@ def test_continuous_session_keeps_standing_requirements_full_pairing_and_durable
             assert ids == [m["tool_call_id"] for m in native if m["role"] == "tool"]
             self.requests.append(deepcopy(messages))
             self.definitions.append(tuple(definitions))
-            from tests.fixtures.completion_reviews import ready_review_for
-            review = ready_review_for(messages)
-            if review is not None:
-                return review
             if messages[-1].get("role") == "capability":
                 text = messages[-1]["result"]["output"]["text"]
                 assert "context_projection" in messages[-1]["result"]["metadata"]

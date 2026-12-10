@@ -236,7 +236,6 @@ def test_cloud_to_local_fallback_preserves_selected_style(tmp_path):
 @pytest.mark.parametrize("native_tools", [True, False])
 def test_local_tool_requests_keep_one_voice(tmp_path, native_tools):
     from app.inference.protocol import ModelCapabilityCall, ModelProtocolFailureCode, ModelResponse
-    from tests.fixtures.completion_reviews import ready_review_for
 
     target = tmp_path / "probe.txt"
     target.write_bytes(b"unchanged")
@@ -246,7 +245,7 @@ def test_local_tool_requests_keep_one_voice(tmp_path, native_tools):
             self.requests.append((deepcopy(messages), tuple(capabilities)))
             if not native_tools:
                 return ModelResponse.failure(ModelProtocolFailureCode.UNSUPPORTED_CAPABILITY_CALLS, "No native tools.")
-            return ready_review_for(messages) or next(self.responses)
+            return next(self.responses)
 
         def respond(self, messages):
             assert not native_tools

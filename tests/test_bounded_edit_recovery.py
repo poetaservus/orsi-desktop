@@ -24,8 +24,8 @@ class RoomyScriptedModel(ScriptedModel):
     context_length = 131072
     max_response_tokens = 1024
 
-    def __init__(self, responses, *, auto_review=True):
-        super().__init__(responses, auto_review=auto_review)
+    def __init__(self, responses):
+        super().__init__(responses)
 
 
 def stopped_report(service, prompt):
@@ -52,10 +52,10 @@ def edit(index, path, old, new, **arguments):
 @pytest.fixture
 def make_service(tmp_path):
     services = []
-    def make(responses, mode="local", approvals_allowed=True, write_enabled=False, auto_review=True):
+    def make(responses, mode="local", approvals_allowed=True, write_enabled=False):
         portable = tmp_path / f"portable-{len(services)}"
         portable.mkdir()
-        model = RoomyScriptedModel(responses, auto_review=auto_review)
+        model = RoomyScriptedModel(responses)
         model.mode = mode
         policy = HostAccessPolicy.full_local(application_root=portable, user_home=tmp_path, acknowledged=True)
         runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True,

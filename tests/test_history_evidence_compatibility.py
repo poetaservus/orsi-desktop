@@ -225,10 +225,13 @@ def test_encrypted_startup_restores_repair_history_and_composer_sends(
         if saved_voice_state != "absent":
             assert all("voice_task" in turn and turn["voice_task"] == voice_task for turn in archived["turns"])
         if legacy_completion:
-            for record in (archived["messages"][-1], archived["turns"][0]["outcome"]):
-                assert {key: record["completion"][key] for key in completion} == completion
-                assert {key: record["completion_history"][0][key] for key in completion} == completion
-            assert {key: archived["auxiliary_completions"][0][key] for key in completion} == completion
+            expected = {key: completion[key] for key in ("failed_tools", "blocked_pdf_previews")}
+            records = (archived["messages"][-1], archived["turns"][0]["outcome"])
+            for value in (archived["auxiliary_completions"][0],
+                          *(record["completion"] for record in records),
+                          *(record["completion_history"][0] for record in records)):
+                assert {key: value[key] for key in expected} == expected
+                assert "unverified_claims" not in value
         assert (Conversation.model_validate_json(json.dumps(archived)).turns[0].goal
                 == Conversation.model_validate_json(json.dumps(payload)).turns[0].goal)
         assert service.store.messages() == []

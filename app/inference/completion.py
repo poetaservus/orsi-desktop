@@ -9,11 +9,11 @@ from app.inference.openai_metrics import OpenAIRequestMetrics
 from app.settings.agent_limits import MAX_AGENT_CAPABILITY_CALLS
 
 
-UnverifiedClaim = Literal["saved_changes", "completed_tests", "passed_checks", "completed_checks",
-                          "completed_inspection", "required_output_files", "visual_verification", "visual_cleanup"]
-MAX_UNVERIFIED_STATEMENTS = 32
-MAX_UNVERIFIED_STATEMENT_CHARS = 512
-_UnverifiedStatement = Annotated[str, Field(min_length=1, max_length=MAX_UNVERIFIED_STATEMENT_CHARS)]
+_HistoricalClaimLabel = Literal[
+    "saved_changes", "completed_tests", "passed_checks", "completed_checks",
+    "completed_inspection", "required_output_files", "visual_verification", "visual_cleanup",
+]
+_HistoricalClaimExcerpt = Annotated[str, Field(min_length=1, max_length=512)]
 _HistoricalPreviewBlock = Literal[
     "consent_required", "recipient_changed", "vision_unavailable", "visual_scope_required",
     "source_unavailable", "source_changed", "unsupported_source", "source_limit",
@@ -102,21 +102,20 @@ class CompletionMetadata(BaseModel):
     # Missing in older histories: absence is not proof a function call existed.
     request_phase: Literal['reply', 'completion_review', 'image_generation', 'context_compaction'] | None = None
     observed_function_call: bool | None = None
-    unverified_claims: tuple[UnverifiedClaim, ...] = Field(default=(), max_length=len(get_args(UnverifiedClaim)))
-    # Local presentation excerpts. Provider request diagnostics export only the fixed claim categories.
-    unverified_statements: tuple[_UnverifiedStatement, ...] = Field(default=(), max_length=MAX_UNVERIFIED_STATEMENTS)
-    additional_unverified_statements: int = Field(default=0, ge=0, le=1_000_000)
     # Saved diagnostic metadata has no role in selecting, authorizing or replaying tools.
     failed_tools: tuple[_HistoricalToolFailure, ...] = Field(default=(), max_length=MAX_AGENT_CAPABILITY_CALLS)
     blocked_pdf_previews: tuple[_HistoricalPreviewBlock, ...] = Field(default=(), max_length=MAX_AGENT_CAPABILITY_CALLS)
+    # Input compatibility for old chats and run receipts. Retired annotations are never republished.
+    historical_claim_labels: tuple[_HistoricalClaimLabel, ...] = Field(default=(),
+        validation_alias="unverified_claims", max_length=len(get_args(_HistoricalClaimLabel)), exclude=True, repr=False)
+    historical_claim_excerpts: tuple[_HistoricalClaimExcerpt, ...] = Field(default=(),
+        validation_alias="unverified_statements", max_length=32, exclude=True, repr=False)
+    historical_claim_count: int = Field(default=0, validation_alias="additional_unverified_statements",
+        ge=0, le=1_000_000, exclude=True, repr=False)
 
     @model_serializer(mode="wrap")
     def omit_empty_historical_diagnostics(self, serialize):
         value = serialize(self)
-        if not self.unverified_statements:
-            value.pop("unverified_statements", None)
-        if not self.additional_unverified_statements:
-            value.pop("additional_unverified_statements", None)
         if not self.failed_tools:
             value.pop("failed_tools", None)
         if not self.blocked_pdf_previews:

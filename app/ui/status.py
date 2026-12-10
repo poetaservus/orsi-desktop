@@ -17,7 +17,6 @@ def progress_sentence(phase):
     return {
         ProgressPhase.PREPARE: ui_extra("I'm preparing the task and its inputs."),
         ProgressPhase.WORK: ui_extra("I'm working through the requested task."),
-        ProgressPhase.REVIEW: ui_extra("I'm checking the result before finishing."),
         ProgressPhase.FINALIZE: ui_extra("I'm saving the response and task history."),
     }[phase]
 

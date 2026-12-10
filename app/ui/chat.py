@@ -197,26 +197,17 @@ class _Message(QFrame):
             else _split_fenced_code(content)
         )
         self.completion_label = None
-        if not from_user and (self.completion.incomplete or self.completion.unverified_claims
-                              or any(kind == "incomplete_code" for kind, _, _ in parts)):
+        if not from_user and (self.completion.incomplete or any(kind == "incomplete_code" for kind, _, _ in parts)):
             indication = (ui_text("Task stopped locally before completion.")
                           if self.completion.finish_reason == "agent_recovery_stop"
                           or self.completion.local_stop_reason in {
                               "repeated_call", "semantic_correction_limit", "protocol_failure_limit"} else
                           ui_extra("Action outcome uncertain.")
                           if self.completion.local_stop_reason == "action_outcome_unknown" else
-                          ui_extra("Tool receipts could not verify these statements.")
-                          if self.completion.unverified_statements else
-                          ui_extra("Verification incomplete.") if self.completion.unverified_claims else
                           ui_text("Incomplete — output limit reached. Partial response.")
                           if self.completion.finish_reason == "length" else
                           ui_text("Incomplete response.") if self.completion.incomplete else
                           ui_text("Incomplete code block — closing fence missing."))
-            if self.completion.unverified_statements:
-                indication += "\n" + "\n".join(f"• {statement}" for statement in self.completion.unverified_statements)
-                if self.completion.additional_unverified_statements:
-                    indication += "\n" + ui_extra("Additional unverified statements ({count})",
-                        count=self.completion.additional_unverified_statements)
             if getattr(content, "status_message", None):
                 indication = ui_text("{indication}\n{detail}", indication=indication, detail=content.status_message)
             elif self.completion.failure_message and self.completion.failure_message not in content:

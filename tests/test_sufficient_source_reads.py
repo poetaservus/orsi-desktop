@@ -148,10 +148,6 @@ class GroundedEditModel(InferenceEngine):
 
     def respond_with_capabilities(self, messages, capabilities):
         self.requests.append(deepcopy(messages))
-        from tests.fixtures.completion_reviews import ready_review_for
-        review = ready_review_for(messages)
-        if review is not None:
-            return review
         self.counter += 1
         latest = messages[-1]
         if latest.get("role") != "capability":

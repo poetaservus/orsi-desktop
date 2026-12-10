@@ -106,3 +106,24 @@ def test_historical_completion_diagnostics_reject_unknown_fields_and_labels(tmp_
         ConversationStore(path)
 
     assert path.read_bytes() == original
+
+
+def test_saved_claim_annotations_are_retired_without_changing_the_answer(tmp_path):
+    from app.inference.request_report import request_report
+
+    answer = "An earlier test run passed. The build remains blocked."
+    path = tmp_path / "chat.json"
+    payload = Conversation().model_dump(mode="json")
+    payload["messages"] = [{"role": "assistant", "content": answer, "completion": {
+        "finish_reason": "stop", "unverified_claims": ["completed_tests"],
+        "unverified_statements": ["An earlier test run passed."], "additional_unverified_statements": 1,
+    }}]
+    JsonStore(path).save(payload)
+
+    store = ConversationStore(path)
+    assistant, = store.visible_messages()
+    assert assistant.content == answer and not assistant.stopped
+    assert assistant.completion.finish_reason == "stop" and not assistant.completion.incomplete
+    assert store.agent_messages() == [{"role": "assistant", "content": answer}]
+    assert "unverified_claims" not in request_report(assistant.completion)
+    assert "unverified_statements" not in assistant.completion.model_dump()

@@ -129,13 +129,12 @@ class AgentRunResult(BaseModel):
     completion: CompletionMetadata = Field(default_factory=CompletionMetadata)
     completion_history: tuple[CompletionMetadata, ...] = Field(default=())
     partial_text: str | None = Field(default=None, min_length=1, max_length=1_000_000)
-    # A generated answer can survive continued verification without becoming a
-    # successful terminal answer or a replayable capability request.
+    # Historical field for turns saved during a former completion review.
     proposed_answer: str | None = Field(default=None, min_length=1, max_length=1_000_000)
     blocked_attempt: BlockedCallAttempt | None = None
     settled_calls: tuple[SettledCall, ...] = Field(default=())
     goal: TaskGoal | None = None
-    completion_review: CompletionReview | None = None
+    completion_review: CompletionReview | None = None  # Historical records only.
     # None preserves the meaning of outcomes saved before evidence anchoring.
     completion_review_current: bool | None = None
     completion_review_receipt_count: int | None = Field(default=None, ge=0, le=MAX_AGENT_CAPABILITY_CALLS)

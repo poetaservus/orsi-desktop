@@ -62,7 +62,7 @@ def task_service(tmp_path):
     responses = [ModelResponse.calls((ModelCapabilityCall(provider_call_id=f"stat-{index}",
         capability="filesystem.stat", arguments={"path": str(target)}),), assistant_text=note)
         for index, (target, note) in enumerate(zip(targets, notes), 1)]
-    model = ProgressModel([*responses, ModelResponse.text("Both files were inspected.")], auto_review=False)
+    model = ProgressModel([*responses, ModelResponse.text("Both files were inspected.")])
     runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True),
         portable_root=tmp_path, state_directory=tmp_path / "state")
     service = ConversationService(model, ConversationStore(tmp_path / "chat.json"),

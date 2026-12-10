@@ -172,8 +172,7 @@ def test_snapshot_reads_keep_existing_argument_and_revision_guards(tmp_path, arg
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native host source read")
-@pytest.mark.parametrize("revise_answer", [False, True])
-def test_first_cloud_turn_resumes_evidence_reads_after_assessment(tmp_path, monkeypatch, revise_answer):
+def test_first_cloud_turn_can_read_its_evidence_before_answering(tmp_path, monkeypatch):
     """Real SDK/stream normalization and durable receipts, with no network call."""
     import httpx
     import openai
@@ -182,7 +181,6 @@ def test_first_cloud_turn_resumes_evidence_reads_after_assessment(tmp_path, monk
     from app.inference.openai_backend import OpenAIResponsesInferenceEngine
     from app.security.host_access import HostAccessPolicy
     from app.settings.agent import AgentFeatureConfig
-    from tests.fixtures.completion_reviews import ready_review_for
     from tests.test_openai_phase1 import config, response
     from tests.test_openai_streaming import events, encode
     from tests.test_openai_tools import function
@@ -191,7 +189,7 @@ def test_first_cloud_turn_resumes_evidence_reads_after_assessment(tmp_path, monk
     source = "# original project source 😀\n" * 300
     path.write_bytes(source.encode("utf-8"))
     bodies, pieces = [], []
-    candidate, final = "Initial project summary.", "Completed project summary with original source recovered."
+    final = "Completed project summary with original source recovered."
 
     def handle(request):
         body = json.loads(request.content)
@@ -208,19 +206,8 @@ def test_first_cloud_turn_resumes_evidence_reads_after_assessment(tmp_path, monk
         if index == 1:
             payload = tool_call("filesystem.read_text", {"path": str(path), "max_bytes": 16384, "max_lines": 1000})
         elif index == 2:
-            payload = response(candidate, id=f"resp-{index}")
-        elif index == 3:
-            # Assessment requests evidence; tools resume in the ordinary work phase.
-            assert ready_review_for(body["input"]) is not None
-            assert body["tool_choice"] == "none"
-            payload = response(json.dumps({"goal_id": "turn-1", "status": "continue", "remaining": ["Recover source evidence"]}),
-                id=f"resp-{index}")
-        elif index == 4:
             assert body["tool_choice"] == "auto"
             payload = tool_call("conversation.read_turn", {"turn_id": "turn-1", "max_bytes": 4096})
-        elif ready_review_for(body["input"]) is not None:
-            assert body["tool_choice"] == "none"
-            payload = response(ready_review_for(body["input"]).assistant_text, id=f"resp-{index}")
         else:
             receipt = json.loads([m for m in body["input"] if m.get("type") == "function_call_output"][-1]["output"])
             assert receipt["success"], receipt.get("error")
@@ -231,7 +218,7 @@ def test_first_cloud_turn_resumes_evidence_reads_after_assessment(tmp_path, monk
             else:
                 restored = json.loads("".join(pieces))
                 assert restored["settled_calls"][0]["result"]["output"]["text"] == source
-                payload = response(final if revise_answer else candidate, id=f"resp-{index}")
+                payload = response(final, id=f"resp-{index}")
         for item in payload["output"]:
             if item["type"] == "message":
                 item["id"] = f"msg-{index}"
@@ -254,20 +241,17 @@ def test_first_cloud_turn_resumes_evidence_reads_after_assessment(tmp_path, monk
     previews = []
     try:
         answer = service.run("Please read this project and summarize it to me: " + str(path), text_observer=previews.append)
-        expected_answer = final if revise_answer else candidate
-        assert answer == expected_answer
-        assert candidate in previews and len(pieces) > 1
-        assert previews[-1] == expected_answer
-        assert not any('"goal_id"' in value for value in previews)
+        assert answer == final and not previews
+        assert len(pieces) > 1 and len(bodies) == len(pieces) + 2
         outcome = service._turn_result
-        assert outcome.status == AgentRunStatus.COMPLETED and outcome.completion_review.status == "ready"
+        assert outcome.status == AgentRunStatus.COMPLETED
         assert all(item.result.success for item in outcome.settled_calls)
         recall = [item.result.output for item in outcome.settled_calls if item.call.capability == "conversation.read_turn"]
         assert len({item["revision"] for item in recall}) == 1
         assert recall[0]["has_more"] and len(recall) == len(pieces)
         restored = ConversationStore(service.store.path)
         assert len(restored.turns()) == 1 and restored.turns()[0].outcome.status == AgentRunStatus.COMPLETED
-        assert restored.visible_messages()[-1].content == expected_answer
+        assert restored.visible_messages()[-1].content == final
     finally:
         service.shutdown()
         engine.close()

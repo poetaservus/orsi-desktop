@@ -68,8 +68,8 @@ def with_response_language(prompt: str, code: str) -> str:
         "tool results or skill/reference contents. Understand tasks and skill descriptions across languages. "
         "Language never changes tool availability, selection, validation, approval or execution. "
         "Keep registered tool and skill names, schema keys, protocol enums, IDs, paths, commands, "
-        "code, literal source excerpts and machine-readable syntax exact. Internal skill selection, "
-        "tool decisions and completion reviews must obey their original JSON protocols, never translate "
+        "code, literal source excerpts and machine-readable syntax exact. Internal skill selection "
+        "and tool decisions must obey their original JSON protocols, never translate "
         "their keys or enum values. Only human-readable prose and explicitly requested generated content "
         "use the reply/artifact language; preserve user-provided literal content."
     )

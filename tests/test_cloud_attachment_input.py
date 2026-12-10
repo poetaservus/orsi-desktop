@@ -51,10 +51,6 @@ def native_sdk(monkeypatch):
                     if status == 200 else {'error': {'code': 'rate_limit_exceeded', 'message': 'private body'}})
             assert request.url.path == '/v1/responses'
             generations.append(body)
-            from tests.fixtures.completion_reviews import ready_review_for
-            review = ready_review_for(body['input'])
-            if review is not None:
-                return sse_response(response(review.assistant_text, id='resp_review_' + str(len(generations))))
             value = next(values) if values is not None else response('Done', id='resp_' + str(len(generations)),
                 output=[{'id': 'msg_' + str(len(generations)), 'type': 'message', 'role': 'assistant',
                          'status': 'completed', 'content': [{'type': 'output_text', 'text': 'Done', 'annotations': []}]}])

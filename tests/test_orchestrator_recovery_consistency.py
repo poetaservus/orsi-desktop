@@ -1,7 +1,4 @@
-"""The inspection/read/edit/completion sequence must work as one bounded workflow."""
-import json
-from pathlib import Path
-import sys
+"""Operation-specific inspection and edit recovery boundaries."""
 
 import pytest
 
@@ -14,8 +11,8 @@ from app.capabilities.contracts import CapabilityErrorCode, CapabilityFailure, C
 from app.capabilities.filesystem_read_text import FilesystemReadTextCapability
 from app.capabilities.project_verification import ProjectInspectCapability
 from app.conversation.store import ConversationStore
-from app.inference.protocol import ModelCapabilityCall, ModelResponse
-from tests.test_bounded_edit_recovery import RoomyScriptedModel, call, read, edit
+from app.inference.protocol import ModelCapabilityCall
+from tests.test_bounded_edit_recovery import RoomyScriptedModel, call, edit
 from tests.test_filesystem_read_text import context
 from tests.test_repair_loop import diagnosis, failed
 
@@ -189,7 +186,7 @@ def recovery_runtime(tmp_path):
     from app.settings.agent import AgentFeatureConfig
     from app.security.host_access import HostAccessPolicy
     portable = tmp_path/'portable'; portable.mkdir()
-    model = RoomyScriptedModel([], auto_review=False)
+    model = RoomyScriptedModel([])
     policy = HostAccessPolicy.full_local(application_root=portable, user_home=tmp_path, acknowledged=True)
     runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True,
         filesystem_read_text_enabled=True, filesystem_edit_text_enabled=True, project_inspect_enabled=True,
@@ -202,94 +199,6 @@ def recovery_runtime(tmp_path):
     run.inspector = runtime.registry.resolve('project.inspect')
     yield model, run
     runtime.shutdown()
-
-
-def assessment(status, remaining=()):
-    return ModelResponse.text(json.dumps(dict(goal_id='turn-1', status=status, remaining=list(remaining))))
-
-
-@pytest.mark.parametrize('mode', ['local', 'cloud', 'native'])
-def test_combined_recovery_finishes_with_one_edit_and_updated_completion_review(tmp_path, monkeypatch, recovery_runtime, mode):
-    native = mode == 'native'
-    path = tmp_path/('index.html' if native else 'App.tsx')
-    old, new = ('Systems pending', 'Systems console') if native else ('old', 'new')
-    path.write_text('''<!doctype html><select id="family"><option value="radial">Radial dial</option>
-        <option value="systems">Systems console</option></select><p id="hero">Radial dial</p><script>
-        document.querySelector('#family').onchange=e=>document.querySelector('#hero').textContent=
-        e.target.value==='systems'?'Systems pending':'Radial dial';</script>''' if native else old)
-    model, run = recovery_runtime; model.mode = 'local' if native else mode
-    attempts = []
-    def inspect(self, args, ctx):
-        attempts.append(args)
-        if len(attempts) == 1:
-            return dict(project_path=str(tmp_path), inspection_complete=False, passed=False, checks=[], problems=[])
-        if len(attempts) < 4:
-            return check(tmp_path, 'unused')[1].output
-        return dict(project_path=str(tmp_path), inspection_complete=True, passed=True, checks=[
-            dict(action='select_option', target='#family', passed=True, selected_value='systems'),
-            dict(action='text', target='#hero', passed=True)], problems=[], evidence_version=2)
-    if native:
-        pytest.importorskip('playwright')
-        from tests.test_project_verification import free_port
-        state = Path(__file__).resolve().parents[1]/'state'
-        if not (state/'playwright').is_dir(): pytest.skip('Local Playwright browser is not installed.')
-        run.inspector.state_directory = state
-        model.supports_local_image_inputs = True
-        model.count_image_message_tokens = model.count_message_tokens
-        original = ProjectInspectCapability.execute
-        def native_inspect(self,args,ctx):
-            attempts.append(args)
-            return original(self,args,ctx)
-        monkeypatch.setattr(ProjectInspectCapability,'execute',native_inspect)
-    else:
-        monkeypatch.setattr(ProjectInspectCapability, 'execute', inspect)
-    args = dict(project_path=str(tmp_path), kind='browser', url='http://localhost/',
-        steps=[dict(action='text', target='#hero', value='systems')])
-    if native:
-        port = free_port()
-        args.update(url=f'http://127.0.0.1:{port}/', server_executable=str(Path(sys.executable).resolve()),
-            server_arguments=['-m','http.server',str(port),'--bind','127.0.0.1'],
-            steps=[dict(action='select_option',target='#family',value='systems'),
-                dict(action='text',target='#hero',value='Systems console')])
-    first_args = {key:value for key,value in args.items() if not native or key not in {'server_executable','server_arguments'}}
-    final_steps = args['steps'] if native else [dict(action='select_option',target='#family',value='systems'),
-        dict(action='text',target='#hero',value='systems')]
-    model.responses = [read(1,path), read(2,path), call(3,'project.inspect',**first_args),
-        ModelResponse.text('Implemented the family; preview has not responded.'),
-        assessment('continue', ['Complete browser inspection; preview did not respond.']),
-        call(6,'project.inspect',**args), edit(7,path,old,new), edit(8,path,old,new),
-        read(9,path), call(10,'project.inspect',**{**args,'timeout_seconds':31}),
-        edit(11,path,old,new), read(12,path),
-        call(13,'project.inspect',**{**args,'steps':final_steps}),
-        ModelResponse.text('Implemented and inspected Systems console.'), assessment('ready')]
-    def explain(messages, definitions):
-        receipt = [m['result']['call_id'] for m in messages if m.get('role') == 'capability'
-            and m.get('capability') == 'project.inspect'][-1]
-        for index, response in enumerate(model.responses):
-            if response.capability_calls and response.capability_calls[0].capability == 'filesystem.edit_text':
-                model.responses[index] = edit(f'grounded-{index}',path,old,new,repair_diagnosis=diagnosis(receipt))
-    model.before_request[6] = explain
-    if native:
-        # The equivalent later inspection may be cited without demanding a new
-        # read after every repeat of the same defect on the unchanged revision.
-        model.before_request[10] = explain
-    outcome = run()
-    assert outcome.status == AgentRunStatus.COMPLETED, outcome
-    assert new in path.read_text() and old not in path.read_text() and len(attempts) == 4
-    edits = [item.result for item in outcome.settled_calls if item.call.capability == 'filesystem.edit_text']
-    assert [item.success for item in edits] == [False, False, True]
-    assert all(item.metadata['edit_recovery'] == 'inspection_diagnosis' for item in edits[:2])
-    assert outcome.assistant_text == 'Implemented and inspected Systems console.'
-    assert outcome.completion_review.status == 'ready' and outcome.completion_review_current
-    assert outcome.completion_review_receipt_count == len(outcome.settled_calls)
-    assert outcome.proposed_answer is None and not model.responses and len(model.requests) == 15
-    assert len(outcome.goal.verification[-1].interaction_assertions) == 2
-    if native:
-        inspections = [item.result.output for item in outcome.settled_calls if item.call.capability == 'project.inspect']
-        assert [item['passed'] for item in inspections] == [False,False,False,True]
-        assert inspections[0]['inspection_complete'] is False
-        assert all(item['owned_processes_released'] for item in inspections)
-        assert inspections[-1]['screenshot_sha256'] in outcome.delivered_visuals
 
 
 @pytest.mark.parametrize('complete', [False, True])
@@ -358,40 +267,6 @@ def test_stale_review_uses_only_prefix_pixels_and_still_rejects_unrecorded_deliv
         store.finish_turn(turn,outcome)
         restored = ConversationStore(store.path).turns()[0].outcome
         assert restored.completion_review == review and not restored.completion_review_current
-
-
-def test_stop_preserves_answer_and_stale_review_through_save_reload_and_next_turn_context(tmp_path, monkeypatch, recovery_runtime):
-    model, run = recovery_runtime
-    attempts = []
-    def inspect(self,args,ctx):
-        attempts.append(args)
-        return dict(project_path=str(tmp_path), inspection_complete=True, passed=len(attempts)>1, checks=[], problems=[])
-    monkeypatch.setattr(ProjectInspectCapability,'execute',inspect)
-    args = dict(project_path=str(tmp_path),kind='browser',url='http://localhost/')
-    model.responses = [call(1,'project.inspect',**args), ModelResponse.text('Implemented; preview was unavailable.'),
-        assessment('continue',['Preview unavailable; complete inspection.']),
-        *[call(i,'project.inspect',**args) for i in range(4,7)]]
-    outcome = run()
-    assert outcome.status == AgentRunStatus.REPEATED_CALL and len(attempts) == 2
-    assert outcome.blocked_attempt.capability == 'project.inspect' and outcome.blocked_attempt.repetition_count == 4
-    assert outcome.proposed_answer == 'Implemented; preview was unavailable.'
-    assert not outcome.completion_review_current and outcome.completion_review_receipt_count == 1
-    assert 'Earlier completion assessment (predates later tool results' in outcome.partial_text
-    assert 'Proposed answer retained' in outcome.partial_text
-    store = ConversationStore(tmp_path/'stopped.json')
-    turn = store.begin_turn('Implement and inspect the Systems console family.')
-    store.finish_turn(turn,outcome)
-    restored = ConversationStore(store.path)
-    assert restored.turns()[0].outcome.completion_review == outcome.completion_review
-    history = next(m['content'] for m in restored.agent_messages(preserve_unfinished=True)
-        if m.get('content','').startswith('Unresolved historical work:'))
-    retained = json.loads(history.split(': ',1)[1])
-    assert retained['remaining'] == [] and retained['earlier_assessment'] == list(outcome.completion_review.remaining)
-    assert 'requires reassessment' in retained['notice']
-    assert restored.recall_turn(turn)['remaining'] == []
-    assert len(restored.turns()[0].settled_calls) == 3
-    # The undispatched fourth proposal is diagnostic evidence, never a settled call.
-    assert all(item.result.call_id != outcome.blocked_attempt.fingerprint for item in restored.turns()[0].settled_calls)
 
 
 def test_repeated_edit_without_changed_prerequisites_stops_before_dispatch_with_exact_reason(tmp_path,monkeypatch,recovery_runtime):

@@ -36,10 +36,6 @@ class EditModel(InferenceEngine):
 
     def respond_with_capabilities(self, messages, capabilities):
         self.seen.append(tuple(item.name for item in capabilities))
-        from tests.fixtures.completion_reviews import ready_review_for
-        review = ready_review_for(messages)
-        if review is not None:
-            return review
         if messages[-1].get("role") == "capability":
             return ModelResponse.text(json.dumps(messages[-1]["result"]))
         self.counter += 1
@@ -152,10 +148,6 @@ def test_ambiguous_edit_can_be_corrected_but_still_requires_approval(service, tm
     calls = []
 
     def respond(messages, capabilities):
-        from tests.fixtures.completion_reviews import ready_review_for
-        review = ready_review_for(messages)
-        if review is not None:
-            return review
         if not calls:
             arguments = {"path": str(target), "old_text": "background: #222;",
                          "new_text": "background: linear-gradient(black, blue);"}

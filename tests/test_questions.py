@@ -298,13 +298,11 @@ def test_streaming_and_incomplete_responses_never_show_control_json(tmp_path):
 
 @pytest.mark.parametrize("mode", ["local", "cloud"])
 @pytest.mark.parametrize("personality", ["original", "choom"])
-def test_reviewed_interview_form_submission_preserves_draft_history_and_policy(app, tmp_path, monkeypatch, mode, personality):
+def test_interview_form_submission_preserves_draft_history_and_policy(app, tmp_path, monkeypatch, mode, personality):
     from tests.test_bounded_edit_recovery import RoomyScriptedModel
-    from tests.test_current_task_completion import review
     from tests.test_skill_activation import make_service
     from tests.test_personality_loading import assert_selected
-    model = RoomyScriptedModel([ModelResponse.text(handoff()), review(),
-                               ModelResponse.text("Here is the completed prompt."), review(goal_id="turn-2")], auto_review=False)
+    model = RoomyScriptedModel([ModelResponse.text(handoff()), ModelResponse.text("Here is the completed prompt.")])
     model.mode = mode
     service, _ = make_service(tmp_path, model=model, agent=True)
     service.select_personality(personality)
@@ -337,17 +335,19 @@ def test_reviewed_interview_form_submission_preserves_draft_history_and_policy(a
         assert len(visible) == 4 and visible[1].question_batch == batch() and visible[2].content == expected
         assert QUESTION_MARKER not in visible[1].content
         assert service.store.messages()[2] == {"role": "user", "content": expected}
-        assert any(m.get("content") == expected for m in model.requests[2])
-        assert len(model.requests) == 4
+        assert len(model.requests) == 2
+        assert any(m.get("content") == expected for m in model.requests[1])
         for request in model.requests:
             assert_selected(request, personality)
         assert service.agent_runtime.registry.model_definitions() == definitions
         assert service.agent_runtime.permission_gate is permissions
         reopened = ConversationStore(service.store.path)
         assert reopened.visible_messages()[1].question_batch == batch()
+        original_messages = service.store.messages()
         window.create_new_session()
         wait_for(lambda: window.thread is None)
-        assert window._question_panel is None and not service.store.messages()
+        assert window._question_panel is None and window._pending_new_chat and not window.chat._messages
+        assert service.store.messages() == original_messages
     finally:
         window.close()
         service.shutdown()
